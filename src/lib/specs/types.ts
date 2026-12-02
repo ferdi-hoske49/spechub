@@ -42,6 +42,7 @@ export interface AgentRunView {
 
 export interface SpecChangeView {
   id: string;
+  projectId: string;
   issueKey: string;
   jiraIssueId: string;
   changeId: string;
@@ -70,6 +71,7 @@ export interface ChangeSummary {
   issueKey: string;
   status: SpecStatus;
   changeId: string;
+  repository: string;
   valid: boolean | null;
   branchUrl: string | null;
 }

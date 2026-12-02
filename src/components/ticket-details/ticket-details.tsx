@@ -35,17 +35,20 @@ import { useRunEvents } from "@/hooks/use-run-events";
 import { cn } from "@/lib/utils";
 import type { TicketDetail } from "@/lib/jira/types";
 import type { SpecChangeView, ValidationView } from "@/lib/specs/types";
+import type { ProjectView } from "@/lib/projects";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 interface ExistingDetection {
-  specs: { source: string; ref: string; path: string; changeId: string; archived: boolean; url: string }[];
-  branches: { name: string; url: string }[];
+  specs: { repository: string; source: string; ref: string; path: string; changeId: string; archived: boolean; url: string }[];
+  branches: { repository: string; name: string; url: string }[];
+  errors?: string[];
 }
 
 type Action = "generate" | "refine" | "undo" | "validate" | "publish" | "cancel" | "discard" | "import" | null;
 
-export function TicketDetails({ issueKey, onChangesUpdated }: { issueKey: string; onChangesUpdated: () => void }) {
+export function TicketDetails({ project, issueKey, onChangesUpdated }: { project: ProjectView; issueKey: string; onChangesUpdated: () => void }) {
   const ticketUrl = `/api/jira/issues/${encodeURIComponent(issueKey)}`;
-  const specUrl = `/api/tickets/${encodeURIComponent(issueKey)}/spec`;
+  const specUrl = `/api/projects/${encodeURIComponent(project.id)}/tickets/${encodeURIComponent(issueKey)}/spec`;
 
   const ticketQ = useSWR<TicketDetail>(ticketUrl, fetcher, { revalidateOnFocus: false });
   const specQ = useSWR<{ change: SpecChangeView | null }>(specUrl, fetcher, {
@@ -58,6 +61,9 @@ export function TicketDetails({ issueKey, onChangesUpdated }: { issueKey: string
   const existingQ = useSWR<ExistingDetection>(showDetection ? `${specUrl}/existing` : null, fetcher, { revalidateOnFocus: false });
 
   const [action, setAction] = useState<Action>(null);
+  // Target repository for (re-)generation; defaults to the failed change's repository or the project's first one.
+  const [repoChoice, setRepoChoice] = useState<string | null>(null);
+  const targetRepo = repoChoice ?? change?.repository ?? project.repositories[0]?.fullName ?? "";
   const [tab, setTab] = useState<string | null>(null);
 
   const refreshAll = useCallback(async () => {
@@ -65,7 +71,7 @@ export function TicketDetails({ issueKey, onChangesUpdated }: { issueKey: string
     onChangesUpdated();
   }, [specQ, onChangesUpdated]);
 
-  const { events } = useRunEvents(issueKey, !!change, () => {
+  const { events } = useRunEvents(specUrl, !!change, () => {
     void refreshAll();
   });
 
@@ -85,7 +91,8 @@ export function TicketDetails({ issueKey, onChangesUpdated }: { issueKey: string
     }
   };
 
-  const generate = () => run("generate", () => api(`${specUrl}/generate`, { method: "POST" })).then((ok) => ok && setTab("activity"));
+  const generate = () =>
+    run("generate", () => api(`${specUrl}/generate`, { method: "POST", json: { repository: targetRepo || undefined } })).then((ok) => ok && setTab("activity"));
   const refine = (instruction: string) => run("refine", () => api(`${specUrl}/refine`, { method: "POST", json: { instruction } }));
   const undo = () => run("undo", () => api(`${specUrl}/undo`, { method: "POST" }), "Last agent change undone");
   const validate = () =>
@@ -110,8 +117,12 @@ export function TicketDetails({ issueKey, onChangesUpdated }: { issueKey: string
     if (!window.confirm(msg)) return;
     void run("discard", () => api(specUrl, { method: "DELETE" }), "Draft discarded");
   };
-  const importSpecs = (ref: string, path: string) =>
-    run("import", () => api(`${specUrl}/import`, { method: "POST", json: { ref, path } }), "Existing specs imported");
+  const importSpecs = (repository: string, ref: string, path: string) =>
+    run("import", () => api(`${specUrl}/import`, { method: "POST", json: { repository, ref, path } }), "Existing specs imported");
+  const repoPicker =
+    project.repositories.length > 1 ? (
+      <RepoPicker repositories={project.repositories} value={targetRepo} onChange={setRepoChoice} disabled={action !== null} />
+    ) : null;
 
   const ticket = ticketQ.data;
   const hasArtifacts = !!change?.artifacts.length;
@@ -167,7 +178,18 @@ export function TicketDetails({ issueKey, onChangesUpdated }: { issueKey: string
           {specQ.isLoading ? (
             <Skeleton className="h-16 w-full" />
           ) : status === "NONE" ? (
-            <NoSpecsPanel busy={busy} action={action} onGenerate={generate} detection={existingQ.data} detectionLoading={existingQ.isLoading} detectionError={existingQ.error} onImport={importSpecs} />
+            <NoSpecsPanel
+              busy={busy}
+              action={action}
+              onGenerate={generate}
+              repoPicker={repoPicker}
+              noRepository={!project.repositories.length}
+              projectId={project.id}
+              detection={existingQ.data}
+              detectionLoading={existingQ.isLoading}
+              detectionError={existingQ.error}
+              onImport={importSpecs}
+            />
           ) : status === "GENERATING" ? (
             <div className="flex flex-wrap items-center gap-3">
               <Loader2 className="size-5 animate-spin text-amber-600" />
@@ -188,7 +210,8 @@ export function TicketDetails({ issueKey, onChangesUpdated }: { issueKey: string
                 <AlertTitle>Spec generation failed</AlertTitle>
                 <AlertDescription className="whitespace-pre-wrap">{change?.error ?? "Unknown error"}</AlertDescription>
               </Alert>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {repoPicker}
                 <Button size="sm" onClick={generate} disabled={busy}>
                   {action === "generate" ? <Loader2 className="animate-spin" /> : <RotateCcw />} Retry
                 </Button>
@@ -197,7 +220,7 @@ export function TicketDetails({ issueKey, onChangesUpdated }: { issueKey: string
                 </Button>
               </div>
               {existingQ.data && (existingQ.data.specs.length > 0 || existingQ.data.branches.length > 0) && (
-                <ExistingList detection={existingQ.data} onImport={importSpecs} busy={busy} />
+                <ExistingList detection={existingQ.data} onImport={importSpecs} busy={busy} multiRepo={project.repositories.length > 1} />
               )}
             </div>
           ) : status === "PUBLISHED" && change ? (
@@ -251,10 +274,45 @@ export function TicketDetails({ issueKey, onChangesUpdated }: { issueKey: string
 
 /* ------------------------------------------------------------------ */
 
+function RepoPicker({
+  repositories,
+  value,
+  onChange,
+  disabled,
+}: {
+  repositories: ProjectView["repositories"];
+  value: string;
+  onChange: (v: string) => void;
+  disabled: boolean;
+}) {
+  return (
+    <Select value={value} onValueChange={onChange} disabled={disabled}>
+      <SelectTrigger size="sm" className="max-w-72" title="Target repository – specs and the feature branch are created here; all project repositories are read as context">
+        <GitBranch className="size-3.5 text-muted-foreground" />
+        <SelectValue placeholder="Target repository" />
+      </SelectTrigger>
+      <SelectContent>
+        {repositories.map((r, i) => (
+          <SelectItem key={r.fullName} value={r.fullName}>
+            {r.fullName}
+            <span className="text-muted-foreground">
+              @{r.baseBranch}
+              {i === 0 ? " · default" : ""}
+            </span>
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
 function NoSpecsPanel({
   busy,
   action,
   onGenerate,
+  repoPicker,
+  noRepository,
+  projectId,
   detection,
   detectionLoading,
   detectionError,
@@ -263,11 +321,25 @@ function NoSpecsPanel({
   busy: boolean;
   action: Action;
   onGenerate: () => void;
+  repoPicker: React.ReactNode;
+  noRepository: boolean;
+  projectId: string;
   detection?: ExistingDetection;
   detectionLoading: boolean;
   detectionError?: Error;
-  onImport: (ref: string, path: string) => void;
+  onImport: (repository: string, ref: string, path: string) => void;
 }) {
+  if (noRepository) {
+    return (
+      <div className="flex flex-wrap items-center gap-3">
+        <FileCode2 className="size-5 text-muted-foreground" />
+        <div className="flex-1 text-sm text-muted-foreground">This project has no GitHub repository yet. Add one to generate specs.</div>
+        <Button asChild size="sm" variant="outline">
+          <a href={`/projects?id=${encodeURIComponent(projectId)}`}>Edit project</a>
+        </Button>
+      </div>
+    );
+  }
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-3">
@@ -275,25 +347,43 @@ function NoSpecsPanel({
         <div className="flex-1">
           <div className="font-medium">No specs yet</div>
           <div className="text-xs text-muted-foreground">
-            The agent reads the ticket and explores the repository, then writes proposal, spec deltas, design and tasks as an OpenSpec change and validates them with the OpenSpec CLI.
+            The agent reads the ticket and explores the project repositories, then writes proposal, spec deltas, design and tasks as an OpenSpec change and validates them with the OpenSpec CLI.
           </div>
         </div>
+        {repoPicker}
         <Button onClick={onGenerate} disabled={busy}>
           {action === "generate" ? <Loader2 className="animate-spin" /> : <Sparkles />} Create Specs
         </Button>
       </div>
       {detectionLoading && (
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Loader2 className="size-3 animate-spin" /> Checking the repository for existing specs and branches of this ticket…
+          <Loader2 className="size-3 animate-spin" /> Checking the project repositories for existing specs and branches of this ticket…
         </div>
       )}
-      {detectionError && <div className="text-xs text-muted-foreground">Could not check the repository: {detectionError.message}</div>}
-      {detection && (detection.specs.length > 0 || detection.branches.length > 0) && <ExistingList detection={detection} onImport={onImport} busy={busy} />}
+      {detectionError && <div className="text-xs text-muted-foreground">Could not check the repositories: {detectionError.message}</div>}
+      {detection?.errors?.map((e) => (
+        <div key={e} className="text-xs text-muted-foreground">
+          Could not check {e}
+        </div>
+      ))}
+      {detection && (detection.specs.length > 0 || detection.branches.length > 0) && (
+        <ExistingList detection={detection} onImport={onImport} busy={busy} multiRepo={!!repoPicker} />
+      )}
     </div>
   );
 }
 
-function ExistingList({ detection, onImport, busy }: { detection: ExistingDetection; onImport: (ref: string, path: string) => void; busy: boolean }) {
+function ExistingList({
+  detection,
+  onImport,
+  busy,
+  multiRepo,
+}: {
+  detection: ExistingDetection;
+  onImport: (repository: string, ref: string, path: string) => void;
+  busy: boolean;
+  multiRepo: boolean;
+}) {
   return (
     <Alert>
       <AlertTriangle />
@@ -301,7 +391,8 @@ function ExistingList({ detection, onImport, busy }: { detection: ExistingDetect
       <AlertDescription>
         <ul className="mt-1 w-full space-y-1.5">
           {detection.specs.map((s) => (
-            <li key={`${s.ref}:${s.path}`} className="flex flex-wrap items-center gap-2 text-xs">
+            <li key={`${s.repository}:${s.ref}:${s.path}`} className="flex flex-wrap items-center gap-2 text-xs">
+              {multiRepo && <span className="font-medium">{s.repository}</span>}
               <code className="rounded bg-muted px-1">{s.path}</code>
               <span className="text-muted-foreground">
                 on <code>{s.ref}</code>
@@ -313,16 +404,18 @@ function ExistingList({ detection, onImport, busy }: { detection: ExistingDetect
                   <ExternalLink /> Open
                 </a>
               </Button>
-              <Button size="xs" variant="outline" disabled={busy} onClick={() => onImport(s.ref, s.path)}>
+              <Button size="xs" variant="outline" disabled={busy} onClick={() => onImport(s.repository, s.ref, s.path)}>
                 <Download /> Import
               </Button>
             </li>
           ))}
           {detection.branches
-            .filter((b) => !detection.specs.some((s) => s.ref === b.name))
+            .filter((b) => !detection.specs.some((s) => s.repository === b.repository && s.ref === b.name))
             .map((b) => (
-              <li key={b.name} className="flex items-center gap-2 text-xs">
-                <GitBranch className="size-3" /> <code>{b.name}</code>
+              <li key={`${b.repository}:${b.name}`} className="flex items-center gap-2 text-xs">
+                <GitBranch className="size-3" />
+                {multiRepo && <span className="font-medium">{b.repository}</span>}
+                <code>{b.name}</code>
                 <span className="text-muted-foreground">(no OpenSpec change on this branch)</span>
                 <span className="flex-1" />
                 <Button asChild size="xs" variant="ghost">
@@ -381,7 +474,8 @@ function DraftPanel({
             <ValidationBadge validation={change.validation} />
           </div>
           <div className="truncate text-xs text-muted-foreground">
-            <code>openspec/changes/{change.changeId}/</code> → branch <code>{change.plannedBranch}</code> from <code>{change.baseBranch}</code>
+            <code>openspec/changes/{change.changeId}/</code> → branch <code>{change.plannedBranch}</code> in <code>{change.repository}</code> from{" "}
+            <code>{change.baseBranch}</code>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">

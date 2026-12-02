@@ -10,10 +10,11 @@ import { ensureRepoSnapshot, getBranchHead, githubFromSettings, parseRepo } from
 import { RepoWorkspace } from "@/lib/repo/workspace";
 import { getArtifactInstructions, materializeSandbox, validateInSandbox, type ValidationResult } from "@/lib/openspec/cli";
 import { getLlmConfig } from "@/lib/settings";
+import { getProject } from "@/lib/projects";
 import { listArtifacts, runChanges } from "@/lib/specs/artifacts";
 import { runRegistry, type RunEvent } from "./events";
 import { apiKeyFor, applyProviderEnvironment, resolveModel } from "./model";
-import { createTools, formatValidation } from "./tools";
+import { createTools, formatValidation, type ToolRepo } from "./tools";
 import { buildFixValidationPrompt, buildGeneratePrompt, buildRefinePrompt, buildSystemPrompt, type PromptRepoContext } from "./prompts";
 
 const MAX_TURNS = Number(process.env.SPECHUB_AGENT_MAX_TURNS ?? 80);
@@ -69,7 +70,23 @@ export async function executeRun(p: RunParams): Promise<void> {
       await db.specChange.update({ where: { id: change.id }, data: { baseCommitSha: sha } });
     }
     const repoDir = await ensureRepoSnapshot(octokit, repoRef, sha);
-    const repo = new RepoWorkspace(repoDir);
+    const repos: ToolRepo[] = [{ name: change.repository, workspace: new RepoWorkspace(repoDir), target: true }];
+    const repoContexts: PromptRepoContext[] = [];
+
+    // Further repositories of the project are read-only context (e.g. frontend + backend).
+    const project = await getProject(change.projectId);
+    for (const r of project.repositories.filter((x) => x.fullName.toLowerCase() !== change.repository.toLowerCase())) {
+      try {
+        status(`Preparing context repository ${r.fullName}@${r.baseBranch}`);
+        const ref = parseRepo(r.fullName);
+        const head = await getBranchHead(octokit, ref, r.baseBranch);
+        const ws = new RepoWorkspace(await ensureRepoSnapshot(octokit, ref, head));
+        repos.push({ name: r.fullName, workspace: ws, target: false });
+        repoContexts.push(await collectRepoContext(ws, r.fullName, r.baseBranch, head, false));
+      } catch (err) {
+        status(`Skipping context repository ${r.fullName}: ${errorMessage(err)}`);
+      }
+    }
 
     status("Loading OpenSpec instructions");
     const initialArtifacts = await listArtifacts(change.id);
@@ -77,7 +94,7 @@ export async function executeRun(p: RunParams): Promise<void> {
     const instructions = await getArtifactInstructions(sandbox, change.changeId);
     const configText = await fs.readFile(path.join(sandbox, "openspec", "config.yaml"), "utf8").catch(() => "");
     const schemaName = configText.match(/^schema:\s*(\S+)/m)?.[1] ?? "spec-driven";
-    const repoContext = await collectRepoContext(repo, change.repository, change.baseBranch, sha);
+    repoContexts.unshift(await collectRepoContext(repos[0].workspace, change.repository, change.baseBranch, sha, true));
 
     const validate = async (): Promise<ValidationResult> => {
       const artifacts = await listArtifacts(change.id);
@@ -103,14 +120,14 @@ export async function executeRun(p: RunParams): Promise<void> {
       runId: p.runId,
       ticket,
       jira,
-      repo,
+      repos,
       validate,
       onFile: (filePath, action) => emit({ type: "file", path: filePath, action }),
     });
 
     const agent = new Agent({
       initialState: {
-        systemPrompt: buildSystemPrompt({ changeId: change.changeId, instructions, schemaName }),
+        systemPrompt: buildSystemPrompt({ changeId: change.changeId, instructions, schemaName, multiRepo: repos.length > 1 }),
         model,
         thinkingLevel: (model.reasoning ? llm.thinkingLevel : "off") as never,
         tools,
@@ -156,8 +173,8 @@ export async function executeRun(p: RunParams): Promise<void> {
     const ticketText = ticketToPromptText(ticket);
     const prompt =
       p.kind === "GENERATE"
-        ? buildGeneratePrompt({ changeId: change.changeId, ticketText, repo: repoContext, existingDraft: initialArtifacts })
-        : buildRefinePrompt({ changeId: change.changeId, instruction: p.instruction ?? "", ticketText, repo: repoContext, artifacts: initialArtifacts });
+        ? buildGeneratePrompt({ changeId: change.changeId, ticketText, repos: repoContexts, existingDraft: initialArtifacts })
+        : buildRefinePrompt({ changeId: change.changeId, instruction: p.instruction ?? "", ticketText, repos: repoContexts, artifacts: initialArtifacts });
 
     status(`Agent started (${model.provider}/${model.id})`);
     await agent.prompt(prompt);
@@ -288,7 +305,7 @@ function toolResultLength(m: ToolResultMessage): number {
   return m.content.reduce((n, c) => n + (c.type === "text" ? c.text.length : 1000), 0);
 }
 
-async function collectRepoContext(repo: RepoWorkspace, repository: string, baseBranch: string, sha: string): Promise<PromptRepoContext> {
+async function collectRepoContext(repo: RepoWorkspace, repository: string, baseBranch: string, sha: string, target: boolean): Promise<PromptRepoContext> {
   const top = await repo.list(".", 1, 200);
   const conventionFiles: string[] = [];
   for (const f of CONVENTION_FILES) if (await repo.exists(f)) conventionFiles.push(f);
@@ -306,5 +323,5 @@ async function collectRepoContext(repo: RepoWorkspace, repository: string, baseB
       break;
     }
   }
-  return { repository, baseBranch, commitSha: sha, topLevel: top.entries, conventionFiles, existingCapabilities, openspecConfig };
+  return { repository, target, baseBranch, commitSha: sha, topLevel: top.entries, conventionFiles, existingCapabilities, openspecConfig };
 }

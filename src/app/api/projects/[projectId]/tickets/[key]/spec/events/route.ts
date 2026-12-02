@@ -4,9 +4,9 @@ import { findChange } from "@/lib/specs/service";
 export const dynamic = "force-dynamic";
 
 /** Server-Sent Events stream of the agent run for this ticket (replays the buffered events of the current/last run). */
-export async function GET(req: Request, ctx: RouteContext<"/api/tickets/[key]/spec/events">) {
-  const { key } = await ctx.params;
-  const change = await findChange(key).catch(() => null);
+export async function GET(req: Request, ctx: RouteContext<"/api/projects/[projectId]/tickets/[key]/spec/events">) {
+  const { projectId, key } = await ctx.params;
+  const change = await findChange(projectId, key).catch(() => null);
   if (!change) return new Response("Not found", { status: 404 });
 
   const encoder = new TextEncoder();

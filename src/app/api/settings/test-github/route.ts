@@ -6,20 +6,20 @@ export const dynamic = "force-dynamic";
 interface Body {
   githubApiUrl?: string;
   githubToken?: string;
-  githubRepository?: string;
-  githubBaseBranch?: string;
+  /** Optional: also check access to this repository and base branch (used by the project editor). */
+  repository?: string;
+  baseBranch?: string;
 }
 
 export const POST = json(async (req: Request) => {
   const b = await readJson<Body>(req);
-  const { octokit, cfg } = await githubFromSettings({
+  const { octokit } = await githubFromSettings({
     apiUrl: b.githubApiUrl?.trim() || undefined,
     token: b.githubToken?.trim() || undefined,
-    repository: b.githubRepository?.trim() || undefined,
   });
-  const res = await testGithub(octokit, cfg.repository);
+  const res = await testGithub(octokit, b.repository?.trim() || null);
   let baseBranchExists: boolean | null = null;
-  const baseBranch = b.githubBaseBranch?.trim() || cfg.baseBranch;
+  const baseBranch = b.baseBranch?.trim() || res.repo?.defaultBranch || null;
   if (res.repo && baseBranch) {
     const [owner, repo] = res.repo.fullName.split("/");
     try {

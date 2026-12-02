@@ -7,8 +7,8 @@
  *   LLM   (OpenAI-compatible, scripted spec agent) http://localhost:4012/v1
  *
  * Usage: node scripts/mock-services.mjs
- * Settings: Jira URL http://localhost:4010 (any e-mail/token), GitHub API URL http://localhost:4011 (any token),
- * repository acme/shop, provider "openai-compatible", base URL http://localhost:4012/v1, model "mock-spec-agent", API key "x".
+ * Settings: Jira URL http://localhost:4010 (any e-mail/token; DEV-142 and DEV-150 are assigned to the current user), GitHub API URL http://localhost:4011 (any token),
+ * project repositories acme/shop (+ optional acme/shop-web as second repository), provider "openai-compatible", base URL http://localhost:4012/v1, model "mock-spec-agent", API key "x".
  */
 import http from "node:http";
 import crypto from "node:crypto";
@@ -56,6 +56,7 @@ const issues = {
       "h2. Context\nPartners integrate with our shop via the REST API. Today they use the credentials of a *real user*, which is a security risk.\n\nh2. Goal\nAdmins can create, list and revoke API keys for integrations.\n* A key is shown only once after creation\n* Keys can be revoked at any time\n* Requests with a revoked key are rejected with {{401}}\n\nSee [API guidelines|https://example.com/api-guidelines].",
     ac: "# Admin can create an API key with a name\n# The plain key is shown exactly once\n# Admin can revoke a key; revoked keys are rejected with 401\n# Keys are stored hashed",
     sprint: 10,
+    mine: true,
   },
   "DEV-143": {
     summary: "Show order history on the account page",
@@ -72,6 +73,7 @@ const issues = {
     description: "VAT is rounded per line item instead of per invoice total. Expected: round on total (see accounting rules).",
     ac: "* VAT is calculated on the invoice total\n* Existing invoices are not changed",
     sprint: 11,
+    mine: true,
   },
   "DEV-160": {
     summary: "Newsletter double opt-in",
@@ -105,7 +107,7 @@ function issueJson(key, full = false) {
     status: { name: i.status[0], statusCategory: { key: i.status[1] } },
     issuetype: { name: i.type, subtask: false, iconUrl: null },
     priority: { name: "Medium" },
-    assignee: { displayName: "Alex Example" },
+    assignee: { displayName: i.mine ? "Mock User" : "Alex Example" },
     updated: "2026-11-30T10:00:00.000+0000",
   };
   if (full) {
@@ -137,13 +139,16 @@ const jira = http.createServer(async (req, res) => {
   if (p === "/rest/agile/1.0/board") return send(res, 200, { isLast: true, values: [{ id: 1, name: "DEV Scrum Board", type: "scrum", location: { projectKey: "DEV" } }] });
   if (p === "/rest/agile/1.0/board/1") return send(res, 200, { id: 1, name: "DEV Scrum Board", type: "scrum" });
   if (p === "/rest/agile/1.0/board/1/sprint") return send(res, 200, { isLast: true, values: sprints });
+  // Supports the only filter SpecHub sends: "assignee = currentUser()" (current user = Mock User).
+  const onlyMine = /assignee\s*=\s*currentUser\(\)/i.test(url.searchParams.get("jql") ?? "");
+  const keys = Object.keys(issues).filter((k) => !onlyMine || issues[k].mine);
   let m = p.match(/^\/rest\/agile\/1\.0\/board\/1\/sprint\/(\d+)\/issue$/);
   if (m) {
-    const list = Object.keys(issues).filter((k) => issues[k].sprint === Number(m[1]));
+    const list = keys.filter((k) => issues[k].sprint === Number(m[1]));
     return send(res, 200, { startAt: 0, total: list.length, issues: list.map((k) => issueJson(k)) });
   }
   if (p === "/rest/agile/1.0/board/1/backlog") {
-    const list = Object.keys(issues).filter((k) => issues[k].sprint === null);
+    const list = keys.filter((k) => issues[k].sprint === null);
     return send(res, 200, { startAt: 0, total: list.length, issues: list.map((k) => issueJson(k)) });
   }
   m = p.match(/^\/rest\/api\/2\/issue\/([A-Z]+-\d+)$/);
@@ -159,7 +164,6 @@ const jira = http.createServer(async (req, res) => {
 /* ------------------------------------------------------------------ */
 
 const OWNER = "acme";
-const REPO = "shop";
 const baseFiles = {
   "README.md": "# Acme Shop\n\nNode.js + Express shop backend with a React frontend.\n\n## Development\n\n- `npm test` runs vitest\n- `npm run dev` starts the server\n",
   "AGENTS.md": "# Agent instructions\n\n- TypeScript strict mode\n- Every feature needs vitest unit tests next to the code (`*.test.ts`)\n- Database access only via `src/server/db/` repositories\n",
@@ -175,12 +179,24 @@ const baseFiles = {
     "# user-auth Specification\n\n## Purpose\n\nAuthenticates shop users via sessions and authorizes admin-only operations.\n\n## Requirements\n\n### Requirement: Session login\nThe system SHALL authenticate users with e-mail and password and create a session.\n\n#### Scenario: Valid credentials\n- **WHEN** a user logs in with valid credentials\n- **THEN** a session is created\n\n### Requirement: Admin authorization\nThe system SHALL restrict admin endpoints to users with role admin.\n\n#### Scenario: Non-admin\n- **WHEN** a customer calls an admin endpoint\n- **THEN** the system responds with 403\n",
 };
 
+const webFiles = {
+  "README.md": "# Acme Shop Web\n\nReact 19 + Vite frontend of the Acme shop. Talks to the backend (acme/shop) via `/api`.\n\n- `npm test` runs vitest + testing-library\n",
+  "package.json": JSON.stringify({ name: "acme-shop-web", scripts: { dev: "vite", test: "vitest run" }, dependencies: { react: "^19", "react-router": "^7" } }, null, 2) + "\n",
+  "src/main.tsx": "import { createRoot } from 'react-dom/client';\nimport { App } from './App';\ncreateRoot(document.getElementById('root')!).render(<App />);\n",
+  "src/App.tsx": "import { Routes, Route } from 'react-router';\nimport { AccountPage } from './pages/AccountPage';\nimport { AdminPage } from './pages/admin/AdminPage';\n\nexport function App() {\n  return (\n    <Routes>\n      <Route path=\"/account\" element={<AccountPage />} />\n      <Route path=\"/admin\" element={<AdminPage />} />\n    </Routes>\n  );\n}\n",
+  "src/pages/AccountPage.tsx": "export function AccountPage() {\n  return <h1>My account</h1>;\n}\n",
+  "src/pages/admin/AdminPage.tsx": "import { useApi } from '../../api/useApi';\n\n/** Admin area – only visible for role admin. */\nexport function AdminPage() {\n  const me = useApi('/api/auth/me');\n  return <h1>Admin {me.data?.email}</h1>;\n}\n",
+  "src/api/useApi.ts": "export function useApi<T = any>(path: string): { data?: T } {\n  return {};\n}\n",
+};
+const REPOS = { shop: baseFiles, "shop-web": webFiles };
+
+// Content-addressed objects are shared; every repository has its own refs.
 const ghState = {
   blobs: new Map(), // sha -> content
   trees: new Map(), // sha -> [{path, sha, type}]
   commits: new Map(), // sha -> { tree, parents, message }
-  refs: new Map(), // "heads/main" -> sha
 };
+const repoRefs = new Map(); // repo name -> Map("heads/main" -> sha)
 function makeTree(files) {
   const entries = Object.entries(files).map(([p, content]) => {
     const sha = sha1("blob" + content);
@@ -196,11 +212,11 @@ function filesOfTree(treeSha) {
   for (const e of ghState.trees.get(treeSha) ?? []) out[e.path] = ghState.blobs.get(e.sha);
   return out;
 }
-{
-  const tree = makeTree(baseFiles);
-  const commit = sha1("commit-initial");
+for (const [name, files] of Object.entries(REPOS)) {
+  const tree = makeTree(files);
+  const commit = sha1("commit-initial-" + name);
   ghState.commits.set(commit, { tree, parents: [], message: "initial" });
-  ghState.refs.set("heads/main", commit);
+  repoRefs.set(name, new Map([["heads/main", commit]]));
 }
 function recursiveTree(treeSha) {
   const files = ghState.trees.get(treeSha) ?? [];
@@ -217,7 +233,7 @@ function tarball(commitSha) {
   const c = ghState.commits.get(commitSha);
   const files = filesOfTree(c.tree);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mock-gh-"));
-  const top = `${OWNER}-${REPO}-${commitSha.slice(0, 7)}`;
+  const top = `${OWNER}-repo-${commitSha.slice(0, 7)}`;
   for (const [p, content] of Object.entries(files)) {
     const abs = path.join(tmp, top, p);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -230,13 +246,13 @@ function tarball(commitSha) {
   tarballCache.set(commitSha, buf);
   return buf;
 }
-const repoJson = () => ({
-  full_name: `${OWNER}/${REPO}`,
-  name: REPO,
+const repoJson = (name) => ({
+  full_name: `${OWNER}/${name}`,
+  name,
   owner: { login: OWNER },
   default_branch: "main",
   private: true,
-  html_url: `http://localhost:${GH_PORT}/${OWNER}/${REPO}`,
+  html_url: `http://localhost:${GH_PORT}/${OWNER}/${name}`,
   permissions: { push: true, pull: true, admin: false },
 });
 
@@ -246,22 +262,24 @@ const github = http.createServer(async (req, res) => {
   const method = req.method;
   if (!req.headers.authorization) return send(res, 401, { message: "Requires authentication" });
   if (p === "/user") return send(res, 200, { login: "mock-user" });
-  if (p === "/user/repos") return send(res, 200, [repoJson()]);
-  const prefix = `/repos/${OWNER}/${REPO}`;
-  if (!p.startsWith(prefix)) return send(res, 404, { message: "Not Found" });
-  const rest = p.slice(prefix.length);
-  if (rest === "" && method === "GET") return send(res, 200, repoJson());
-  if (rest === "/branches") return send(res, 200, [...ghState.refs.keys()].filter((r) => r.startsWith("heads/")).map((r) => ({ name: r.slice(6) })));
+  if (p === "/user/repos") return send(res, 200, Object.keys(REPOS).map(repoJson));
+  const rm = p.match(/^\/repos\/([^/]+)\/([^/]+)(.*)$/);
+  if (!rm || rm[1] !== OWNER || !repoRefs.has(rm[2])) return send(res, 404, { message: "Not Found" });
+  const repoName = rm[2];
+  const refs = repoRefs.get(repoName);
+  const rest = rm[3];
+  if (rest === "" && method === "GET") return send(res, 200, repoJson(repoName));
+  if (rest === "/branches") return send(res, 200, [...refs.keys()].filter((r) => r.startsWith("heads/")).map((r) => ({ name: r.slice(6) })));
   let m = rest.match(/^\/git\/ref\/(.+)$/);
   if (m && method === "GET") {
-    const sha = ghState.refs.get(m[1]);
+    const sha = refs.get(m[1]);
     return sha ? send(res, 200, { ref: `refs/${m[1]}`, object: { sha, type: "commit" } }) : send(res, 404, { message: "Not Found" });
   }
   m = rest.match(/^\/git\/matching-refs\/(.+)$/);
-  if (m) return send(res, 200, [...ghState.refs.entries()].filter(([r]) => r.startsWith(m[1])).map(([r, sha]) => ({ ref: `refs/${r}`, object: { sha } })));
+  if (m) return send(res, 200, [...refs.entries()].filter(([r]) => r.startsWith(m[1])).map(([r, sha]) => ({ ref: `refs/${r}`, object: { sha } })));
   m = rest.match(/^\/tarball\/(.+)$/);
   if (m) {
-    const sha = ghState.commits.has(m[1]) ? m[1] : ghState.refs.get(`heads/${m[1]}`);
+    const sha = ghState.commits.has(m[1]) ? m[1] : refs.get(`heads/${m[1]}`);
     if (!sha) return send(res, 404, { message: "Not Found" });
     return send(res, 200, tarball(sha), { "Content-Type": "application/x-gzip" });
   }
@@ -292,21 +310,21 @@ const github = http.createServer(async (req, res) => {
     const b = await readBody(req);
     const sha = sha1("commit" + b.tree + b.message + Date.now());
     ghState.commits.set(sha, { tree: b.tree, parents: b.parents ?? [], message: b.message });
-    console.log(`[github] commit ${sha.slice(0, 7)}: ${String(b.message).split("\n")[0]}`);
+    console.log(`[github] ${repoName}: commit ${sha.slice(0, 7)}: ${String(b.message).split("\n")[0]}`);
     return send(res, 201, { sha });
   }
   if (rest === "/git/refs" && method === "POST") {
     const b = await readBody(req);
     const ref = String(b.ref).replace(/^refs\//, "");
-    if (ghState.refs.has(ref)) return send(res, 422, { message: "Reference already exists" });
-    ghState.refs.set(ref, b.sha);
-    console.log(`[github] created ${ref} -> ${b.sha.slice(0, 7)} (${Object.keys(filesOfTree(ghState.commits.get(b.sha).tree)).filter((f) => f.startsWith("openspec/changes")).join(", ")})`);
+    if (refs.has(ref)) return send(res, 422, { message: "Reference already exists" });
+    refs.set(ref, b.sha);
+    console.log(`[github] ${repoName}: created ${ref} -> ${b.sha.slice(0, 7)} (${Object.keys(filesOfTree(ghState.commits.get(b.sha).tree)).filter((f) => f.startsWith("openspec/changes")).join(", ")})`);
     return send(res, 201, { ref: `refs/${ref}`, object: { sha: b.sha } });
   }
   m = rest.match(/^\/contents\/(.+)$/);
   if (m) {
-    const ref = url.searchParams.get("ref") ?? ghState.refs.get("heads/main");
-    const commit = ghState.commits.get(ref) ?? ghState.commits.get(ghState.refs.get(`heads/${ref}`));
+    const ref = url.searchParams.get("ref") ?? refs.get("heads/main");
+    const commit = ghState.commits.get(ref) ?? ghState.commits.get(refs.get(`heads/${ref}`));
     const files = commit ? filesOfTree(commit.tree) : {};
     if (files[m[1]] === undefined) return send(res, 404, { message: "Not Found" });
     return send(res, 200, { type: "file", path: m[1], content: Buffer.from(files[m[1]]).toString("base64"), encoding: "base64" });
@@ -354,8 +372,11 @@ function scriptedStep(messages) {
   switch (step) {
     case 0:
       return { text: "I'll start by exploring the repository structure.", tool: { name: "list_repository_files", args: { depth: 3 } } };
-    case 1:
-      return tool("search_repository", { query: "requireAdmin" });
+    case 1: {
+      // Multi-repository projects: also look at the read-only context repository.
+      const contextRepo = prompt.match(/<repository role="context \(read-only\)">\nRepository: (\S+)/)?.[1];
+      return contextRepo ? tool("list_repository_files", { repository: contextRepo, depth: 2 }) : tool("search_repository", { query: "requireAdmin" });
+    }
     case 2:
       return tool("read_specs", { scope: "repository" });
     case 3:
@@ -429,5 +450,5 @@ const llm = http.createServer(async (req, res) => {
 });
 
 jira.listen(JIRA_PORT, () => console.log(`[mock] Jira   http://localhost:${JIRA_PORT}`));
-github.listen(GH_PORT, () => console.log(`[mock] GitHub http://localhost:${GH_PORT}  (repo ${OWNER}/${REPO}, base branch main)`));
+github.listen(GH_PORT, () => console.log(`[mock] GitHub http://localhost:${GH_PORT}  (repos ${Object.keys(REPOS).map((n) => `${OWNER}/${n}`).join(", ")}, base branch main)`));
 llm.listen(LLM_PORT, () => console.log(`[mock] LLM    http://localhost:${LLM_PORT}/v1  (model mock-spec-agent)`));

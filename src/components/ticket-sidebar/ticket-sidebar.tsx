@@ -2,17 +2,24 @@
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
-import { ChevronRight, RefreshCw, Search, Settings } from "lucide-react";
+import { ChevronRight, FolderKanban, RefreshCw, Search, Settings, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { JiraStatusPill, SpecStatusBadge } from "@/components/status";
 import { cn } from "@/lib/utils";
 import type { BoardTickets, TicketGroup, TicketSummary } from "@/lib/jira/types";
 import type { ChangeSummary } from "@/lib/specs/types";
+import type { ProjectView } from "@/lib/projects";
 
 interface Props {
+  projects: ProjectView[];
+  project: ProjectView;
+  onSelectProject: (id: string) => void;
+  onOnlyMineChange: (onlyMine: boolean) => void;
   data: BoardTickets | undefined;
   error: Error | undefined;
   loading: boolean;
@@ -30,7 +37,7 @@ const GROUP_LABEL: Record<TicketGroup["kind"], string> = {
   board: "Board",
 };
 
-export function TicketSidebar({ data, error, loading, changes, selectedKey, onSelect, onRefresh }: Props) {
+export function TicketSidebar({ projects, project, onSelectProject, onOnlyMineChange, data, error, loading, changes, selectedKey, onSelect, onRefresh }: Props) {
   const [query, setQuery] = useState("");
   const changeMap = useMemo(() => new Map(changes.map((c) => [c.issueKey, c])), [changes]);
 
@@ -48,21 +55,48 @@ export function TicketSidebar({ data, error, loading, changes, selectedKey, onSe
       .filter((g) => g.issues.length > 0);
   }, [data, query]);
 
-  const notConfigured = error && /not configured|No Jira board/i.test(error.message);
+  const noBoard = error && /No Jira board/i.test(error.message);
+  const notConfigured = error && /not configured/i.test(error.message);
+  const total = data?.groups.reduce((n, g) => n + g.issues.length, 0) ?? 0;
 
   return (
     <aside className="flex w-[360px] shrink-0 flex-col border-r bg-muted/20">
       <div className="space-y-2 border-b p-3">
-        <div className="flex items-center justify-between">
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold">{data?.board.name ?? "Jira Tickets"}</div>
-            <div className="text-[11px] text-muted-foreground">
-              {data ? `Loaded ${new Date(data.loadedAt).toLocaleTimeString()}` : loading ? "Loading…" : " "}
-            </div>
-          </div>
+        <div className="flex items-center gap-1">
+          <Select value={project.id} onValueChange={onSelectProject}>
+            <SelectTrigger className="h-8 min-w-0 flex-1 font-semibold">
+              <FolderKanban className="size-3.5 text-muted-foreground" />
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {projects.map((p) => (
+                <SelectItem key={p.id} value={p.id}>
+                  {p.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Button asChild variant="ghost" size="icon-sm" title="Edit project">
+            <Link href={`/projects?id=${encodeURIComponent(project.id)}`}>
+              <Settings />
+            </Link>
+          </Button>
           <Button variant="ghost" size="icon-sm" onClick={onRefresh} disabled={loading} title="Reload tickets from Jira">
             <RefreshCw className={cn(loading && "animate-spin")} />
           </Button>
+        </div>
+        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+          <span className="min-w-0 truncate">
+            {data
+              ? `${data.board.name} · ${total} ticket${total === 1 ? "" : "s"} · ${new Date(data.loadedAt).toLocaleTimeString()}`
+              : loading
+                ? "Loading…"
+                : project.jiraBoardName}
+          </span>
+          <label className="flex shrink-0 cursor-pointer items-center gap-1.5" title="Only issues assigned to your Jira account (assignee = currentUser())">
+            <UserRound className="size-3" /> Only mine
+            <Switch size="sm" checked={project.onlyMyTickets} onCheckedChange={onOnlyMineChange} />
+          </label>
         </div>
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -81,10 +115,12 @@ export function TicketSidebar({ data, error, loading, changes, selectedKey, onSe
 
         {error && !data && (
           <div className="space-y-3 p-4 text-sm">
-            <p className="text-muted-foreground">{notConfigured ? "Connect Jira and select a board to see tickets." : error.message}</p>
+            <p className="text-muted-foreground">
+              {noBoard ? "Select a Jira board for this project to see tickets." : notConfigured ? "Connect Jira in Settings to see tickets." : error.message}
+            </p>
             <Button asChild size="sm" variant="outline">
-              <Link href="/settings">
-                <Settings /> Open Settings
+              <Link href={noBoard ? `/projects?id=${encodeURIComponent(project.id)}` : "/settings"}>
+                <Settings /> {noBoard ? "Edit project" : "Open Settings"}
               </Link>
             </Button>
           </div>
@@ -94,7 +130,11 @@ export function TicketSidebar({ data, error, loading, changes, selectedKey, onSe
           <TicketGroupSection key={g.id} group={g} changeMap={changeMap} selectedKey={selectedKey} onSelect={onSelect} forceOpen={!!query} />
         ))}
 
-        {data && groups.length === 0 && <p className="p-4 text-sm text-muted-foreground">No tickets match “{query}”.</p>}
+        {data && groups.length === 0 && (
+          <p className="p-4 text-sm text-muted-foreground">
+            {query ? `No tickets match “${query}”.` : data.onlyMine ? "No tickets assigned to you on this board." : "No tickets on this board."}
+          </p>
+        )}
       </div>
     </aside>
   );

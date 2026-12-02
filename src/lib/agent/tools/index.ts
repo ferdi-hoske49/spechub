@@ -10,13 +10,21 @@ import type { RepoWorkspace } from "@/lib/repo/workspace";
 import type { ValidationResult } from "@/lib/openspec/cli";
 import { deleteArtifact, listArtifacts, normalizeArtifactPath, writeArtifact, type ArtifactAction } from "@/lib/specs/artifacts";
 
+export interface ToolRepo {
+  name: string; // owner/repo
+  workspace: RepoWorkspace;
+  /** The change is written to (and validated against) the target repository. */
+  target: boolean;
+}
+
 export interface ToolContext {
   specChangeId: string;
   changeId: string;
   runId: string;
   ticket: TicketDetail;
   jira: JiraClient;
-  repo: RepoWorkspace;
+  /** First entry = target repository; further entries are read-only context. */
+  repos: ToolRepo[];
   onFile: (path: string, action: ArtifactAction) => void;
   validate: () => Promise<ValidationResult>;
 }
@@ -50,6 +58,24 @@ export function formatValidation(v: ValidationResult): string {
 }
 
 export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string, unknown>>[] {
+  const target = ctx.repos.find((r) => r.target) ?? ctx.repos[0];
+  const multi = ctx.repos.length > 1;
+  // Only offered when the project has more than one repository.
+  const repositorySchema = Type.Optional(
+    Type.String({ description: `Repository to operate on (default: target ${target.name}). One of: ${ctx.repos.map((r) => r.name).join(", ")}.` }),
+  );
+  // Typed as always present so tool params stay well-typed; omitted from the schema for single-repo projects.
+  const repoParam = (multi ? { repository: repositorySchema } : {}) as { repository: typeof repositorySchema };
+  const pick = (name?: string): ToolRepo => {
+    if (!name) return target;
+    const n = name.trim().toLowerCase();
+    const r = ctx.repos.find((x) => x.name.toLowerCase() === n) ?? ctx.repos.find((x) => x.name.split("/")[1].toLowerCase() === n);
+    if (!r) throw new Error(`Unknown repository "${name}". Available: ${ctx.repos.map((x) => x.name).join(", ")}`);
+    return r;
+  };
+  const label = (r: ToolRepo, t: string) => (multi ? `${t}\n(repository: ${r.name}${r.target ? ", target" : ", read-only context"})` : t);
+  const repoOf = (params: unknown) => pick((params as { repository?: string }).repository);
+
   const tools = [
     tool({
       name: "get_jira_issue",
@@ -69,20 +95,23 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       name: "list_repository_files",
       label: "List repository files",
       description:
-        "List files and directories of the target repository (read-only snapshot of the base branch). Directories end with '/'. Common build/dependency folders are hidden. Use depth to control recursion.",
+        "List files and directories of a repository (read-only snapshot of the base branch). Directories end with '/'. Common build/dependency folders are hidden. Use depth to control recursion.",
       parameters: Type.Object({
+        ...repoParam,
         path: Type.Optional(Type.String({ description: "Directory relative to the repository root. Default: root." })),
         depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 6, description: "Recursion depth (default 2)." })),
         find: Type.Optional(Type.String({ description: "Instead of listing, return all file paths containing this substring (case-insensitive)." })),
       }),
-      execute: async ({ path: p, depth, find }) => {
+      execute: async (params) => {
+        const { path: p, depth, find } = params;
+        const r = repoOf(params);
         if (find) {
-          const found = await ctx.repo.findPaths(find, 100);
-          return text(found.length ? found.join("\n") : `No paths containing "${find}".`, { count: found.length });
+          const found = await r.workspace.findPaths(find, 100);
+          return text(label(r, found.length ? found.join("\n") : `No paths containing "${find}".`), { count: found.length });
         }
-        const { entries, truncated } = await ctx.repo.list(p ?? ".", depth ?? 2, 500);
+        const { entries, truncated } = await r.workspace.list(p ?? ".", depth ?? 2, 500);
         return text(
-          (entries.length ? entries.join("\n") : "(empty)") + (truncated ? "\n… (truncated – list a subdirectory for more)" : ""),
+          label(r, (entries.length ? entries.join("\n") : "(empty)") + (truncated ? "\n… (truncated – list a subdirectory for more)" : "")),
           { count: entries.length },
         );
       },
@@ -91,16 +120,19 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
     tool({
       name: "read_repository_file",
       label: "Read repository file",
-      description: "Read a text file from the repository. Returns numbered lines. Use offset/limit for large files.",
+      description: "Read a text file from a repository. Returns numbered lines. Use offset/limit for large files.",
       parameters: Type.Object({
+        ...repoParam,
         path: Type.String({ description: "File path relative to the repository root." }),
         offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based start line (default 1)." })),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Number of lines (default 400)." })),
       }),
-      execute: async ({ path: p, offset, limit }) => {
-        const r = await ctx.repo.read(p, offset ?? 1, limit ?? 400);
+      execute: async (params) => {
+        const { path: p, offset, limit } = params;
+        const repo = repoOf(params);
+        const r = await repo.workspace.read(p, offset ?? 1, limit ?? 400);
         const footer = r.truncated ? `\n… (file has ${r.totalLines} lines – use offset to read more)` : "";
-        return text(r.text + footer, { path: p, totalLines: r.totalLines });
+        return text(label(repo, r.text + footer), { path: p, totalLines: r.totalLines });
       },
     }),
 
@@ -108,8 +140,9 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       name: "search_repository",
       label: "Search repository",
       description:
-        "Search file contents in the repository (like grep). Returns 'path:line: text' matches. Use it to find relevant modules, APIs, types, routes, tests and conventions.",
+        "Search file contents in a repository (like grep). Returns 'path:line: text' matches. Use it to find relevant modules, APIs, types, routes, tests and conventions.",
       parameters: Type.Object({
+        ...repoParam,
         query: Type.String({ description: "Text or regular expression to search for." }),
         regex: Type.Optional(Type.Boolean({ description: "Interpret query as a JavaScript regular expression (default false)." })),
         caseSensitive: Type.Optional(Type.Boolean()),
@@ -118,9 +151,10 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
         maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 300 })),
       }),
       execute: async (params) => {
-        const r = await ctx.repo.search(params);
-        if (!r.matches.length) return text(`No matches for "${params.query}" (${r.filesScanned} files scanned).`);
-        return text(r.matches.join("\n") + (r.truncated ? "\n… (more matches – narrow the search)" : ""), { matches: r.matches.length });
+        const repo = repoOf(params);
+        const r = await repo.workspace.search(params);
+        if (!r.matches.length) return text(label(repo, `No matches for "${params.query}" (${r.filesScanned} files scanned).`));
+        return text(label(repo, r.matches.join("\n") + (r.truncated ? "\n… (more matches – narrow the search)" : "")), { matches: r.matches.length });
       },
     }),
 
@@ -128,7 +162,7 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       name: "read_specs",
       label: "Read specs",
       description:
-        "Read OpenSpec content. scope='draft' (default) returns the current draft artifacts of this change (all files, or one via path). scope='repository' lists the repository's existing main specs (openspec/specs/**/spec.md) or returns one of them via path (e.g. 'auth/spec.md' or 'auth'). This replaces `openspec list --specs` / `openspec show`.",
+        "Read OpenSpec content. scope='draft' (default) returns the current draft artifacts of this change (all files, or one via path). scope='repository' lists the (target) repository's existing main specs (openspec/specs/**/spec.md) or returns one of them via path (e.g. 'auth/spec.md' or 'auth'). This replaces `openspec list --specs` / `openspec show`.",
       parameters: Type.Object({
         scope: Type.Optional(Type.Union([Type.Literal("draft"), Type.Literal("repository")])),
         path: Type.Optional(Type.String({ description: "Artifact path (draft) or capability path (repository)." })),
@@ -136,22 +170,22 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       execute: async ({ scope, path: p }) => {
         if (scope === "repository") {
           const base = "openspec/specs";
-          if (!(await ctx.repo.exists(base))) return text("The repository has no openspec/specs directory yet (no existing capabilities).");
+          if (!(await target.workspace.exists(base))) return text("The repository has no openspec/specs directory yet (no existing capabilities).");
           if (p) {
             const rel = p.replace(/^openspec\/specs\//, "").replace(/\/spec\.md$/, "");
             const file = path.posix.join(base, rel, "spec.md");
-            const abs = ctx.repo.resolve(file);
+            const abs = target.workspace.resolve(file);
             const content = await fs.readFile(abs, "utf8").catch(() => null);
             if (content === null) throw new Error(`No main spec at ${file}. Use read_specs(scope='repository') to list capabilities.`);
             return text(`# ${file}\n\n${content}`);
           }
           const specs: string[] = [];
-          for await (const f of ctx.repo.walkFiles(base)) if (f.endsWith("/spec.md")) specs.push(f);
+          for await (const f of target.workspace.walkFiles(base)) if (f.endsWith("/spec.md")) specs.push(f);
           specs.sort();
           if (!specs.length) return text("No existing main specs in openspec/specs.");
           const lines: string[] = [];
           for (const f of specs) {
-            const content = await fs.readFile(ctx.repo.resolve(f), "utf8").catch(() => "");
+            const content = await fs.readFile(target.workspace.resolve(f), "utf8").catch(() => "");
             const purpose = content.match(/##\s+Purpose\s*\n+([\s\S]*?)(\n##\s|$)/)?.[1]?.trim().split("\n")[0] ?? "";
             const reqs = [...content.matchAll(/^###\s+Requirement:\s*(.+)$/gm)].map((m) => m[1].trim());
             lines.push(`- ${f.replace(/^openspec\/specs\//, "").replace(/\/spec\.md$/, "")}: ${purpose.slice(0, 200)}\n  Requirements: ${reqs.join("; ") || "-"}`);

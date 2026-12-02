@@ -16,7 +16,7 @@ cp .env.example .env        # optional: LLM-/AWS-Defaults setzen
 npm run dev                 # wendet Migrationen an und startet http://localhost:3000
 ```
 
-Dann unter **Settings** Jira, GitHub und LLM konfigurieren (jeweils mit „Test connection“), Board wählen, speichern.
+Dann unter **Settings** die Verbindungen zu Jira, GitHub und LLM konfigurieren (jeweils mit „Test connection“) und unter **Projects** ein Projekt anlegen: **ein Jira-Board + ein oder mehrere GitHub-Repositories** (je mit Base Branch). Im Workspace wird das Projekt oben in der Ticket-Liste gewechselt.
 
 ### Demo ohne Zugangsdaten (Mock-Services)
 
@@ -24,7 +24,7 @@ Dann unter **Settings** Jira, GitHub und LLM konfigurieren (jeweils mit „Test 
 npm run mock    # Jira :4010, GitHub :4011, scripted LLM :4012
 ```
 
-Settings: Jira `http://localhost:4010` (beliebige E-Mail/Token), GitHub API URL `http://localhost:4011` (beliebiger Token), Repository `acme/shop`, LLM-Provider `openai-compatible`, Base URL `http://localhost:4012/v1`, Model `mock-spec-agent`. Der Mock-GitHub hält Branches nur im Speicher. Jira/GitHub-Mocks lassen sich auch mit echtem LLM (z. B. Bedrock) kombinieren.
+Settings: Jira `http://localhost:4010` (beliebige E-Mail/Token), GitHub API URL `http://localhost:4011` (beliebiger Token), LLM-Provider `openai-compatible`, Base URL `http://localhost:4012/v1`, Model `mock-spec-agent`. Projekt: Board `DEV Scrum Board`, Repositories `acme/shop` (Backend) und optional `acme/shop-web` (Frontend). DEV-142 und DEV-150 sind dem aktuellen Benutzer zugewiesen („Only mine“). Der Mock-GitHub hält Branches nur im Speicher. Jira/GitHub-Mocks lassen sich auch mit echtem LLM (z. B. Bedrock) kombinieren.
 
 ## Konfiguration
 
@@ -60,11 +60,21 @@ Der Port ist bewusst nur an `127.0.0.1` gebunden. `~/.aws` wird für Bedrock-Pro
 
 ## Funktionsweise
 
+### Projekte
+
+| | |
+| --- | --- |
+| **Board** | Tickets werden live geladen und nach Sprints gruppiert (aktiv, zukünftig, Backlog, letzte 5 abgeschlossene). |
+| **Only mine** | Pro Projekt (Default: an), im Workspace umschaltbar: nur Tickets mit `assignee = currentUser()` – also dem Account der Jira-Verbindung. Leere zukünftige/abgeschlossene Sprints werden dann ausgeblendet. |
+| **Repositories** | 1..n, sortiert. Pro Ticket wird ein **Ziel-Repository** gewählt (Default: das erste) – dort entstehen `openspec/changes/<id>/` und der Feature Branch. Alle weiteren Repositories des Projekts liest der Agent als read-only Kontext (z. B. Frontend + Backend). |
+
+Pro Projekt und Ticket gibt es genau einen Spec-Change. Mehrere Projekte können dasselbe Repository nutzen; existierende Branches werden auch dann nie überschrieben.
+
 ### Status pro Ticket
 
 | Status | Aktion |
 | --- | --- |
-| No Specs | **Create Specs** (plus Erkennung bereits vorhandener Specs/Branches im Repo mit Import) |
+| No Specs | Ziel-Repository wählen, **Create Specs** (plus Erkennung bereits vorhandener Specs/Branches in allen Projekt-Repos mit Import) |
 | Generating | Live-Agent-Log (SSE), Cancel |
 | Draft | Specs ansehen (Rendered/Source/Diff), **Update Specs**, Validate, **Undo last change**, **Create Branch** |
 | Published | **Open GitHub Branch** + Handover-Snippet |
@@ -77,8 +87,8 @@ Pi-Agent (`@mariozechner/pi-agent-core`) mit einem kleinen, isolierten Tool-Set:
 | Tool | Zweck |
 | --- | --- |
 | `get_jira_issue` | Ticket-Kontext (auch Parent/verlinkte Tickets) |
-| `list_repository_files`, `read_repository_file`, `search_repository` | Read-only Snapshot des Base Branch (Tarball via GitHub API) |
-| `read_specs` | Draft-Artefakte bzw. bestehende `openspec/specs` des Repos |
+| `list_repository_files`, `read_repository_file`, `search_repository` | Read-only Snapshot des Base Branch (Tarball via GitHub API); bei Projekten mit mehreren Repos mit optionalem Parameter `repository` |
+| `read_specs` | Draft-Artefakte bzw. bestehende `openspec/specs` des Ziel-Repos |
 | `write_spec`, `delete_spec` | Artefakte im Draft (DB) – nie direkt im Repo |
 | `validate_specs` | `openspec validate` in einer Sandbox mit den bestehenden Repo-Specs |
 
@@ -94,19 +104,20 @@ Deterministischer Backend-Code (Octokit): validieren → Branch `feature/<KEY>-<
 
 ```
 src/
-├── app/                  # Next.js App Router: Workspace (/), Settings, API-Routen (/api/**)
-├── components/           # ticket-sidebar, ticket-details, spec-viewer, spec-refinement, agent-activity, settings
+├── app/                  # Next.js App Router: Workspace (/), Projects, Settings, API-Routen (/api/**, Tickets unter /api/projects/[id]/…)
+├── components/           # ticket-sidebar, ticket-details, spec-viewer, spec-refinement, agent-activity, projects, settings
 └── lib/
     ├── jira/             # REST-Client, Wiki→Markdown
     ├── github/           # Octokit: Snapshot, Erkennung, Publish
     ├── agent/            # runtime.ts, tools/, prompts/, model.ts, events.ts (SSE-Registry)
     ├── openspec/         # CLI-Wrapper: Sandbox, Validierung, Instruktionen
     ├── specs/            # Lifecycle-Service, Artefakte + Undo
+    ├── projects.ts       # Projekte (Board + Repositories)
     └── db/               # Prisma (SQLite, better-sqlite3 Adapter)
-prisma/schema.prisma      # Settings, SpecChange, SpecArtifact, AgentRun
+prisma/schema.prisma      # Settings, Project, ProjectRepository, SpecChange, SpecArtifact, AgentRun
 scripts/mock-services.mjs # Offline-Mocks für Demo & E2E
 ```
 
 ## Bewusst nicht enthalten
 
-SSO, Multi-User, Rollen, Review-Workflow, Pull Requests, Jira Write-back, Multi-Repo, Job-Queue, RAG – siehe PoC-Spezifikation. Laufende Agent-Runs leben im Node-Prozess; ein Neustart markiert sie als unterbrochen (Retry möglich).
+SSO, Multi-User, Rollen, Review-Workflow, Pull Requests, Jira Write-back, Specs über mehrere Repos hinweg (ein Change lebt immer in genau einem Ziel-Repo), Job-Queue, RAG – siehe PoC-Spezifikation. Laufende Agent-Runs leben im Node-Prozess; ein Neustart markiert sie als unterbrochen (Retry möglich).

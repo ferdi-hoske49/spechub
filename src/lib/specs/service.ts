@@ -9,11 +9,11 @@ import {
   parseRepo,
   publishBranch,
   readRemoteDirectory,
-  requireRepository,
   type ExistingDetection,
 } from "@/lib/github/client";
 import { DEFAULT_OPENSPEC_CONFIG, defaultChangeMeta, materializeSandbox, removeSandbox, validateInSandbox, type ValidationResult } from "@/lib/openspec/cli";
-import { getGithubConfig, getLlmConfig } from "@/lib/settings";
+import { getLlmConfig } from "@/lib/settings";
+import { getProject, pickRepository } from "@/lib/projects";
 import { runRegistry } from "@/lib/agent/events";
 import { executeRun } from "@/lib/agent/runtime";
 import { listArtifacts, undoRun, writeArtifact } from "./artifacts";
@@ -63,12 +63,6 @@ export function deriveBranchName(issueKey: string, changeId: string): string {
 /* Queries                                                             */
 /* ------------------------------------------------------------------ */
 
-async function currentRepository(): Promise<{ repository: string; baseBranch: string }> {
-  const gh = await getGithubConfig();
-  const ref = requireRepository(gh);
-  return { repository: ref.full, baseBranch: gh.baseBranch };
-}
-
 /** Marks runs that were interrupted (e.g. by a server restart) as failed. */
 async function recoverStale(change: { id: string; status: string }) {
   if (change.status !== "GENERATING" || runRegistry.isActive(change.id)) return false;
@@ -84,17 +78,16 @@ async function recoverStale(change: { id: string; status: string }) {
   return true;
 }
 
-export async function findChange(issueKey: string) {
-  const { repository } = await currentRepository();
-  const change = await db.specChange.findUnique({ where: { repository_issueKey: { repository, issueKey: issueKey.toUpperCase() } } });
+export async function findChange(projectId: string, issueKey: string) {
+  const change = await db.specChange.findUnique({ where: { projectId_issueKey: { projectId, issueKey: issueKey.toUpperCase() } } });
   if (change && (await recoverStale(change))) {
     return db.specChange.findUnique({ where: { id: change.id } });
   }
   return change;
 }
 
-export async function getChangeView(issueKey: string): Promise<SpecChangeView | null> {
-  const change = await findChange(issueKey);
+export async function getChangeView(projectId: string, issueKey: string): Promise<SpecChangeView | null> {
+  const change = await findChange(projectId, issueKey);
   if (!change) return null;
   const [artifacts, runs] = await Promise.all([
     listArtifacts(change.id),
@@ -103,6 +96,7 @@ export async function getChangeView(issueKey: string): Promise<SpecChangeView | 
   const lastRunChanges = change.lastRunId ? (runs.find((r) => r.id === change.lastRunId)?.changesJson ?? null) : null;
   return {
     id: change.id,
+    projectId: change.projectId,
     issueKey: change.issueKey,
     jiraIssueId: change.jiraIssueId,
     changeId: change.changeId,
@@ -145,14 +139,8 @@ export async function getChangeView(issueKey: string): Promise<SpecChangeView | 
   };
 }
 
-export async function listChangeSummaries() {
-  let repository: string;
-  try {
-    repository = (await currentRepository()).repository;
-  } catch {
-    return [];
-  }
-  const changes = await db.specChange.findMany({ where: { repository }, orderBy: { updatedAt: "desc" } });
+export async function listChangeSummaries(projectId: string) {
+  const changes = await db.specChange.findMany({ where: { projectId }, orderBy: { updatedAt: "desc" } });
   const result = [];
   for (const c of changes) {
     const current = (await recoverStale(c)) ? ((await db.specChange.findUnique({ where: { id: c.id } })) ?? c) : c;
@@ -160,6 +148,7 @@ export async function listChangeSummaries() {
       issueKey: current.issueKey,
       status: current.status,
       changeId: current.changeId,
+      repository: current.repository,
       valid: current.valid,
       branchUrl: current.branchUrl,
     });
@@ -167,10 +156,26 @@ export async function listChangeSummaries() {
   return result;
 }
 
-export async function detectExistingForTicket(issueKey: string): Promise<ExistingDetection> {
-  const { octokit, cfg } = await githubFromSettings();
-  const ref = requireRepository(cfg);
-  return detectExisting(octokit, ref, cfg.baseBranch, issueKey.toUpperCase());
+/** Scans all repositories of the project for specs / branches that belong to the ticket. */
+export async function detectExistingForTicket(projectId: string, issueKey: string): Promise<ExistingDetection> {
+  const project = await getProject(projectId);
+  const { octokit } = await githubFromSettings();
+  const results = await Promise.all(
+    project.repositories.map(async (r) => {
+      try {
+        return { ...(await detectExisting(octokit, parseRepo(r.fullName), r.baseBranch, issueKey.toUpperCase())), error: null };
+      } catch (err) {
+        return { specs: [], branches: [], error: `${r.fullName}: ${(err as Error).message}` };
+      }
+    }),
+  );
+  const errors = results.map((r) => r.error).filter((e): e is string => !!e);
+  if (errors.length && errors.length === results.length) throw new AppError(errors.join("\n"), 502);
+  return {
+    specs: results.flatMap((r) => r.specs),
+    branches: results.flatMap((r) => r.branches),
+    errors,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -187,11 +192,13 @@ async function startRun(specChangeId: string, kind: "GENERATE" | "REFINE", instr
   return run.id;
 }
 
-export async function startGeneration(issueKey: string) {
+export async function startGeneration(projectId: string, issueKey: string, repository?: string | null) {
   const key = issueKey.toUpperCase();
   await getLlmConfig(); // fail fast when the LLM is not configured
-  const { repository, baseBranch } = await currentRepository();
-  const existing = await findChange(key);
+  const project = await getProject(projectId);
+  const existing = await findChange(projectId, key);
+  // Retrying a failed run keeps its target repository unless another one is chosen explicitly.
+  const target = pickRepository(project, repository ?? existing?.repository);
 
   if (existing) {
     if (runRegistry.isActive(existing.id)) throw new AppError("An agent run is already in progress for this ticket.", 409);
@@ -200,7 +207,12 @@ export async function startGeneration(issueKey: string) {
     if (existing.status === "DRAFT" && artifacts.length) {
       throw new AppError("A draft already exists. Use 'Update Specs' to refine it or discard it first.", 409);
     }
-    await db.specChange.update({ where: { id: existing.id }, data: { baseBranch } });
+    const repoChanged = existing.repository !== target.fullName;
+    if (repoChanged && artifacts.length) throw new AppError("The draft belongs to another repository. Discard it first to switch the repository.", 409);
+    await db.specChange.update({
+      where: { id: existing.id },
+      data: { repository: target.fullName, baseBranch: target.baseBranch, ...(repoChanged ? { baseCommitSha: null } : {}) },
+    });
     return startRun(existing.id, "GENERATE");
   }
 
@@ -208,30 +220,31 @@ export async function startGeneration(issueKey: string) {
   const ticket = await jira.getIssue(key);
   const change = await db.specChange.create({
     data: {
+      projectId,
       jiraIssueId: ticket.id,
       issueKey: ticket.key.toUpperCase(),
       changeId: deriveChangeId(ticket.key, ticket.summary),
       status: "GENERATING",
-      repository,
-      baseBranch,
+      repository: target.fullName,
+      baseBranch: target.baseBranch,
     },
   });
   return startRun(change.id, "GENERATE");
 }
 
-async function requireDraft(issueKey: string) {
-  const change = await findChange(issueKey);
+async function requireDraft(projectId: string, issueKey: string) {
+  const change = await findChange(projectId, issueKey);
   if (!change) throw new AppError("No specs exist for this ticket yet.", 404);
   if (runRegistry.isActive(change.id)) throw new AppError("An agent run is already in progress for this ticket.", 409);
   return change;
 }
 
-export async function startRefinement(issueKey: string, instruction: string) {
+export async function startRefinement(projectId: string, issueKey: string, instruction: string) {
   const text = instruction.trim();
   if (!text) throw new AppError("Please describe the change you want.");
   if (text.length > 10_000) throw new AppError("The change request is too long (max 10,000 characters).");
   await getLlmConfig();
-  const change = await requireDraft(issueKey);
+  const change = await requireDraft(projectId, issueKey);
   if (change.status !== "DRAFT") throw new AppError(`Specs can only be refined in status DRAFT (current: ${change.status}).`, 409);
   return startRun(change.id, "REFINE", text);
 }
@@ -250,8 +263,8 @@ async function snapshotFor(change: { repository: string; baseCommitSha: string |
   }
 }
 
-export async function validateChange(issueKey: string): Promise<ValidationResult> {
-  const change = await requireDraft(issueKey);
+export async function validateChange(projectId: string, issueKey: string): Promise<ValidationResult> {
+  const change = await requireDraft(projectId, issueKey);
   const artifacts = await listArtifacts(change.id);
   const repoDir = await snapshotFor(change);
   const sandbox = await materializeSandbox({ specChangeId: change.id, changeId: change.changeId, artifacts, repoDir });
@@ -269,8 +282,8 @@ export async function validateChange(issueKey: string): Promise<ValidationResult
   return v;
 }
 
-export async function undoLastRun(issueKey: string) {
-  const change = await requireDraft(issueKey);
+export async function undoLastRun(projectId: string, issueKey: string) {
+  const change = await requireDraft(projectId, issueKey);
   if (!change.lastRunId) throw new AppError("There is nothing to undo.", 409);
   if (change.status === "PUBLISHED") throw new AppError("Published specs cannot be undone.", 409);
   await undoRun(change.id, change.lastRunId);
@@ -282,21 +295,21 @@ export async function undoLastRun(issueKey: string) {
     return { deleted: true };
   }
   await db.specChange.update({ where: { id: change.id }, data: { lastRunId: null, status: "DRAFT", error: null } });
-  await validateChange(issueKey).catch(() => null);
+  await validateChange(projectId, issueKey).catch(() => null);
   return { deleted: false };
 }
 
-export async function discardChange(issueKey: string) {
-  const change = await requireDraft(issueKey);
+export async function discardChange(projectId: string, issueKey: string) {
+  const change = await requireDraft(projectId, issueKey);
   await db.specChange.delete({ where: { id: change.id } });
   await removeSandbox(change.id);
 }
 
-export async function publishChange(issueKey: string) {
-  const change = await requireDraft(issueKey);
+export async function publishChange(projectId: string, issueKey: string) {
+  const change = await requireDraft(projectId, issueKey);
   if (change.status !== "DRAFT") throw new AppError(`Only drafts can be published (current: ${change.status}).`, 409);
 
-  const validation = await validateChange(issueKey);
+  const validation = await validateChange(projectId, issueKey);
   if (!validation.valid) {
     throw new AppError(
       `OpenSpec validation failed – fix the specs before creating the branch:\n${validation.issues
@@ -308,7 +321,7 @@ export async function publishChange(issueKey: string) {
     );
   }
 
-  const { octokit, cfg } = await githubFromSettings();
+  const { octokit } = await githubFromSettings();
   const ref = parseRepo(change.repository);
   const artifacts = await listArtifacts(change.id);
   const files = artifacts.map((a) => ({ path: `openspec/changes/${change.changeId}/${a.filePath}`, content: a.content }));
@@ -317,7 +330,7 @@ export async function publishChange(issueKey: string) {
   }
   const branch = deriveBranchName(change.issueKey, change.changeId);
   const result = await publishBranch(octokit, ref, {
-    baseBranch: change.baseBranch || cfg.baseBranch,
+    baseBranch: change.baseBranch || "main",
     branch,
     message: `docs(spec): add OpenSpec for ${change.issueKey}\n\nOpenSpec change: openspec/changes/${change.changeId}\nGenerated with SpecHub.`,
     files,
@@ -339,13 +352,14 @@ export async function publishChange(issueKey: string) {
 }
 
 /** Imports specs that already exist in the repository (base branch or a ticket branch). */
-export async function importExisting(issueKey: string, source: { ref: string; path: string }) {
+export async function importExisting(projectId: string, issueKey: string, source: { repository?: string | null; ref: string; path: string }) {
   const key = issueKey.toUpperCase();
-  const existing = await findChange(key);
+  const existing = await findChange(projectId, key);
   if (existing) throw new AppError("This ticket already has specs in SpecHub. Discard them first.", 409);
 
-  const { octokit, cfg } = await githubFromSettings();
-  const ref = requireRepository(cfg);
+  const target = pickRepository(await getProject(projectId), source.repository);
+  const { octokit } = await githubFromSettings();
+  const ref = parseRepo(target.fullName);
   if (!/^openspec\/changes\/(archive\/)?[^/]+$/.test(source.path)) throw new AppError("Invalid spec path.");
   const { files, headSha } = await readRemoteDirectory(octokit, ref, source.ref, source.path);
   if (!files.length) throw new AppError(`No files found in ${source.path}@${source.ref}.`, 404);
@@ -354,17 +368,18 @@ export async function importExisting(issueKey: string, source: { ref: string; pa
   const ticket = await jira.getIssue(key);
   const folder = source.path.split("/").pop()!;
   const changeId = folder.replace(/^\d{4}-\d{2}-\d{2}-/, "");
-  const isFeatureBranch = source.ref !== cfg.baseBranch;
+  const isFeatureBranch = source.ref !== target.baseBranch;
   const htmlBase = (await octokit.rest.repos.get({ owner: ref.owner, repo: ref.repo })).data.html_url;
 
   const change = await db.specChange.create({
     data: {
+      projectId,
       jiraIssueId: ticket.id,
       issueKey: key,
       changeId,
       status: isFeatureBranch ? "PUBLISHED" : "DRAFT",
       repository: ref.full,
-      baseBranch: cfg.baseBranch,
+      baseBranch: target.baseBranch,
       baseCommitSha: isFeatureBranch ? null : headSha,
       branch: isFeatureBranch ? source.ref : null,
       branchUrl: isFeatureBranch ? `${htmlBase}/tree/${encodeURI(source.ref)}` : null,
@@ -375,6 +390,6 @@ export async function importExisting(issueKey: string, source: { ref: string; pa
   for (const f of files) {
     if (f.path.endsWith(".md") || f.path === ".openspec.yaml") await writeArtifact(change.id, null, f.path, f.content);
   }
-  if (!isFeatureBranch) await validateChange(key).catch(() => null);
+  if (!isFeatureBranch) await validateChange(projectId, key).catch(() => null);
   return change.id;
 }

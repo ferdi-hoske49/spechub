@@ -11,15 +11,12 @@ export interface JiraConfig {
   authType: JiraAuthType;
   email: string | null;
   token: string;
-  boardId: number | null;
   acceptanceField: string | null;
 }
 
 export interface GithubConfig {
   apiUrl: string;
   token: string;
-  repository: string | null; // owner/repo
-  baseBranch: string;
 }
 
 export interface LlmConfig {
@@ -38,13 +35,9 @@ export interface PublicSettings {
   jiraAuthType: JiraAuthType;
   jiraEmail: string;
   hasJiraToken: boolean;
-  jiraBoardId: number | null;
-  jiraBoardName: string;
   jiraAcceptanceField: string;
   githubApiUrl: string;
   hasGithubToken: boolean;
-  githubRepository: string;
-  githubBaseBranch: string;
   llmProvider: string;
   llmModel: string;
   hasLlmApiKey: boolean;
@@ -62,13 +55,9 @@ export interface SettingsInput {
   jiraEmail?: string;
   /** undefined = keep, "" or null = clear, other = set */
   jiraToken?: string | null;
-  jiraBoardId?: number | null;
-  jiraBoardName?: string | null;
   jiraAcceptanceField?: string | null;
   githubApiUrl?: string | null;
   githubToken?: string | null;
-  githubRepository?: string | null;
-  githubBaseBranch?: string;
   llmProvider?: string | null;
   llmModel?: string | null;
   llmApiKey?: string | null;
@@ -103,13 +92,9 @@ export async function updateSettings(input: SettingsInput): Promise<PublicSettin
     jiraAuthType: input.jiraAuthType,
     jiraEmail: trimOrNull(input.jiraEmail),
     jiraTokenEnc: secretUpdate(input.jiraToken),
-    jiraBoardId: input.jiraBoardId,
-    jiraBoardName: trimOrNull(input.jiraBoardName ?? undefined),
     jiraAcceptanceField: trimOrNull(input.jiraAcceptanceField ?? undefined),
     githubApiUrl: trimOrNull(input.githubApiUrl ?? undefined)?.replace(/\/+$/, ""),
     githubTokenEnc: secretUpdate(input.githubToken),
-    githubRepository: trimOrNull(input.githubRepository ?? undefined),
-    githubBaseBranch: input.githubBaseBranch?.trim() || undefined,
     llmProvider: trimOrNull(input.llmProvider ?? undefined),
     llmModel: trimOrNull(input.llmModel ?? undefined),
     llmApiKeyEnc: secretUpdate(input.llmApiKey),
@@ -118,11 +103,9 @@ export async function updateSettings(input: SettingsInput): Promise<PublicSettin
     llmAwsRegion: trimOrNull(input.llmAwsRegion ?? undefined),
     llmAwsProfile: trimOrNull(input.llmAwsProfile ?? undefined),
   };
-  // input.jiraBoardId === null explicitly clears; the trimOrNull helpers map "" to null.
-  if (input.jiraBoardName === null) data.jiraBoardName = null;
+  // The trimOrNull helpers map "" to null; explicit null clears as well.
   if (input.jiraAcceptanceField === null) data.jiraAcceptanceField = null;
   if (input.githubApiUrl === null) data.githubApiUrl = null;
-  if (input.githubRepository === null) data.githubRepository = null;
   if (input.llmProvider === null) data.llmProvider = null;
   if (input.llmModel === null) data.llmModel = null;
   if (input.llmBaseUrl === null) data.llmBaseUrl = null;
@@ -140,13 +123,9 @@ export async function getPublicSettings(): Promise<PublicSettings> {
     jiraAuthType: (s.jiraAuthType as JiraAuthType) ?? "cloud",
     jiraEmail: s.jiraEmail ?? "",
     hasJiraToken: !!s.jiraTokenEnc,
-    jiraBoardId: s.jiraBoardId,
-    jiraBoardName: s.jiraBoardName ?? "",
     jiraAcceptanceField: s.jiraAcceptanceField ?? "",
     githubApiUrl: s.githubApiUrl ?? "",
     hasGithubToken: !!s.githubTokenEnc || !!process.env.SPECHUB_GITHUB_TOKEN,
-    githubRepository: s.githubRepository ?? "",
-    githubBaseBranch: s.githubBaseBranch || "main",
     llmProvider: s.llmProvider ?? "",
     llmModel: s.llmModel ?? "",
     hasLlmApiKey: !!s.llmApiKeyEnc,
@@ -186,7 +165,6 @@ export async function getJiraConfig(overrides?: Partial<JiraConfig>): Promise<Ji
     authType,
     email: email ?? null,
     token,
-    boardId: overrides?.boardId ?? s.jiraBoardId,
     acceptanceField: s.jiraAcceptanceField,
   };
 }
@@ -198,8 +176,6 @@ export async function getGithubConfig(overrides?: Partial<GithubConfig>): Promis
   return {
     apiUrl: overrides?.apiUrl || s.githubApiUrl || "https://api.github.com",
     token,
-    repository: overrides?.repository ?? s.githubRepository,
-    baseBranch: overrides?.baseBranch || s.githubBaseBranch || "main",
   };
 }
 
@@ -217,11 +193,4 @@ export async function getLlmConfig(): Promise<LlmConfig> {
     awsRegion: s.llmAwsRegion || null,
     awsProfile: s.llmAwsProfile || null,
   };
-}
-
-export function requireRepository(cfg: GithubConfig): { owner: string; repo: string; full: string } {
-  if (!cfg.repository) throw new ConfigError("GitHub repository is not configured.");
-  const [owner, repo] = cfg.repository.split("/");
-  if (!owner || !repo) throw new ConfigError(`Invalid repository "${cfg.repository}" – expected owner/repo.`);
-  return { owner, repo, full: `${owner}/${repo}` };
 }

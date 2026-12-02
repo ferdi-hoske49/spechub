@@ -98,7 +98,7 @@ export class JiraClient {
     return { id: b.id, name: b.name, type: b.type };
   }
 
-  private async paginateIssues(path: string, extra?: Record<string, string>): Promise<{ issues: TicketSummary[]; truncated: boolean }> {
+  private async paginateIssues(path: string, extra?: Record<string, string | undefined>): Promise<{ issues: TicketSummary[]; truncated: boolean }> {
     const issues: TicketSummary[] = [];
     let startAt = 0;
     while (issues.length < MAX_ISSUES_PER_GROUP) {
@@ -130,11 +130,13 @@ export class JiraClient {
     return sprints;
   }
 
-  async getBoardTickets(boardId?: number | null): Promise<BoardTickets> {
-    const id = boardId ?? this.cfg.boardId;
-    if (!id) throw new ConfigError("No Jira board selected. Choose a board in Settings.");
+  async getBoardTickets(boardId: number | null | undefined, opts: { onlyMine?: boolean } = {}): Promise<BoardTickets> {
+    const id = boardId;
+    if (!id) throw new ConfigError("No Jira board selected for this project. Choose a board under Projects.");
     const board = await this.getBoard(id);
     const groups: TicketGroup[] = [];
+    // The agile endpoints combine this JQL with the board filter. currentUser() = the authenticated account.
+    const filter = { jql: opts.onlyMine ? "assignee = currentUser()" : undefined };
 
     if (board.type === "scrum") {
       const sprints = await this.listSprints(id);
@@ -151,7 +153,7 @@ export class JiraClient {
         ...closed.map((s) => ({ s, kind: "closed" as const })),
       ];
       const sprintGroups = await mapLimit(ordered, 4, async ({ s, kind }) => {
-        const { issues, truncated } = await this.paginateIssues(`/rest/agile/1.0/board/${id}/sprint/${s.id}/issue`);
+        const { issues, truncated } = await this.paginateIssues(`/rest/agile/1.0/board/${id}/sprint/${s.id}/issue`, filter);
         return {
           id: `sprint-${s.id}`,
           kind,
@@ -162,15 +164,17 @@ export class JiraClient {
           truncated,
         } satisfies TicketGroup;
       });
-      const backlog = await this.paginateIssues(`/rest/agile/1.0/board/${id}/backlog`);
-      groups.push(...sprintGroups.filter((g) => g.kind !== "closed"));
+      const backlog = await this.paginateIssues(`/rest/agile/1.0/board/${id}/backlog`, filter);
+      // With the "only mine" filter, empty future / closed sprints are just noise.
+      const visible = (g: TicketGroup) => !opts.onlyMine || g.kind === "active" || g.issues.length > 0;
+      groups.push(...sprintGroups.filter((g) => g.kind !== "closed" && visible(g)));
       groups.push({ id: "backlog", kind: "backlog", name: "Backlog", startDate: null, endDate: null, ...backlog });
-      groups.push(...sprintGroups.filter((g) => g.kind === "closed"));
+      groups.push(...sprintGroups.filter((g) => g.kind === "closed" && visible(g)));
     } else {
       // Kanban / simple boards have no sprints – show the board issues (and backlog if enabled).
       let backlogKeys = new Set<string>();
       try {
-        const backlog = await this.paginateIssues(`/rest/agile/1.0/board/${id}/backlog`);
+        const backlog = await this.paginateIssues(`/rest/agile/1.0/board/${id}/backlog`, filter);
         if (backlog.issues.length) {
           backlogKeys = new Set(backlog.issues.map((i) => i.key));
           groups.push({ id: "backlog", kind: "backlog", name: "Backlog", startDate: null, endDate: null, ...backlog });
@@ -178,7 +182,7 @@ export class JiraClient {
       } catch {
         /* backlog not enabled on this board */
       }
-      const all = await this.paginateIssues(`/rest/agile/1.0/board/${id}/issue`);
+      const all = await this.paginateIssues(`/rest/agile/1.0/board/${id}/issue`, filter);
       groups.unshift({
         id: "board",
         kind: "board",
@@ -190,7 +194,7 @@ export class JiraClient {
       });
     }
 
-    return { board, groups, loadedAt: new Date().toISOString() };
+    return { board, groups, onlyMine: !!opts.onlyMine, loadedAt: new Date().toISOString() };
   }
 
   async getIssue(key: string): Promise<TicketDetail> {

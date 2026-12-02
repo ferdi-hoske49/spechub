@@ -3,16 +3,16 @@ import { discardChange, getChangeView } from "@/lib/specs/service";
 
 export const dynamic = "force-dynamic";
 
-type Ctx = RouteContext<"/api/tickets/[key]/spec">;
+type Ctx = RouteContext<"/api/projects/[projectId]/tickets/[key]/spec">;
 
 export const GET = json(async (_req: Request, ctx: Ctx) => {
-  const { key } = await ctx.params;
-  return { change: await getChangeView(key) };
+  const { projectId, key } = await ctx.params;
+  return { change: await getChangeView(projectId, key) };
 });
 
 /** Discards the local spec draft (never touches GitHub). */
 export const DELETE = json(async (_req: Request, ctx: Ctx) => {
-  const { key } = await ctx.params;
-  await discardChange(key);
+  const { projectId, key } = await ctx.params;
+  await discardChange(projectId, key);
   return { ok: true };
 });

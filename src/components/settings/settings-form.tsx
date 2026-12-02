@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import useSWR from "swr";
 import { toast } from "sonner";
 import { CheckCircle2, Loader2, Plug, Save, XCircle, Bot, GitBranch, SquareKanban, ShieldAlert } from "lucide-react";
@@ -11,9 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, fetcher } from "@/lib/client/api";
-import { cn } from "@/lib/utils";
 import type { PublicSettings } from "@/lib/settings";
-import type { JiraBoard } from "@/lib/jira/types";
 
 type TestState = { state: "idle" | "running" | "ok" | "error"; message?: string };
 
@@ -22,13 +20,9 @@ interface Form {
   jiraAuthType: "cloud" | "datacenter" | "crowd";
   jiraEmail: string;
   jiraToken: string;
-  jiraBoardId: number | null;
-  jiraBoardName: string;
   jiraAcceptanceField: string;
   githubApiUrl: string;
   githubToken: string;
-  githubRepository: string;
-  githubBaseBranch: string;
   llmProvider: string;
   llmModel: string;
   llmApiKey: string;
@@ -47,13 +41,9 @@ function toForm(s: PublicSettings): Form {
     jiraAuthType: s.jiraAuthType,
     jiraEmail: s.jiraEmail,
     jiraToken: "",
-    jiraBoardId: s.jiraBoardId,
-    jiraBoardName: s.jiraBoardName,
     jiraAcceptanceField: s.jiraAcceptanceField,
     githubApiUrl: s.githubApiUrl,
     githubToken: "",
-    githubRepository: s.githubRepository,
-    githubBaseBranch: s.githubBaseBranch || "main",
     llmProvider: s.llmProvider,
     llmModel: s.llmModel,
     llmApiKey: "",
@@ -71,12 +61,6 @@ export function SettingsForm() {
   const [jiraTest, setJiraTest] = useState<TestState>({ state: "idle" });
   const [ghTest, setGhTest] = useState<TestState>({ state: "idle" });
   const [llmTest, setLlmTest] = useState<TestState>({ state: "idle" });
-  const [boards, setBoards] = useState<JiraBoard[] | null>(null);
-  const [boardFilter, setBoardFilter] = useState("");
-  const [loadingBoards, setLoadingBoards] = useState(false);
-  const [repos, setRepos] = useState<{ fullName: string; defaultBranch: string; canPush: boolean; private: boolean }[] | null>(null);
-  const [loadingRepos, setLoadingRepos] = useState(false);
-  const [branches, setBranches] = useState<string[]>([]);
 
   // Initialise the form once the settings are loaded (state adjustment during render).
   if (settingsQ.data && !form) setForm(toForm(settingsQ.data));
@@ -99,8 +83,6 @@ export function SettingsForm() {
   const ghBody = () => ({
     githubApiUrl: form?.githubApiUrl,
     githubToken: form?.githubToken,
-    githubRepository: form?.githubRepository,
-    githubBaseBranch: form?.githubBaseBranch,
   });
 
   const save = async (silent = false) => {
@@ -128,69 +110,18 @@ export function SettingsForm() {
     try {
       const r = await api<{ user: string; email: string | null }>("/api/settings/test-jira", { method: "POST", json: jiraBody() });
       setJiraTest({ state: "ok", message: `Connected as ${r.user}${r.email ? ` (${r.email})` : ""}` });
-      void loadBoards();
     } catch (err) {
       setJiraTest({ state: "error", message: (err as Error).message });
-    }
-  };
-
-  const loadBoards = async () => {
-    setLoadingBoards(true);
-    try {
-      const r = await api<{ boards: JiraBoard[] }>("/api/jira/boards", { method: "POST", json: jiraBody() });
-      setBoards(r.boards);
-    } catch (err) {
-      toast.error((err as Error).message);
-    } finally {
-      setLoadingBoards(false);
     }
   };
 
   const testGithub = async () => {
     setGhTest({ state: "running" });
     try {
-      const r = await api<{
-        login: string;
-        repo: { fullName: string; defaultBranch: string; canPush: boolean } | null;
-        baseBranch: string;
-        baseBranchExists: boolean | null;
-      }>("/api/settings/test-github", { method: "POST", json: ghBody() });
-      const parts = [`Authenticated as ${r.login}`];
-      let ok = true;
-      if (r.repo) {
-        parts.push(`repository ${r.repo.fullName} (${r.repo.canPush ? "write access" : "NO write access"})`);
-        if (!r.repo.canPush) ok = false;
-        if (r.baseBranchExists === false) {
-          parts.push(`base branch “${r.baseBranch}” not found (default: ${r.repo.defaultBranch})`);
-          ok = false;
-        }
-      }
-      setGhTest({ state: ok ? "ok" : "error", message: parts.join(" · ") });
-      void loadRepos();
-      if (form?.githubRepository) void loadBranches(form.githubRepository);
+      const r = await api<{ login: string }>("/api/settings/test-github", { method: "POST", json: ghBody() });
+      setGhTest({ state: "ok", message: `Authenticated as ${r.login}` });
     } catch (err) {
       setGhTest({ state: "error", message: (err as Error).message });
-    }
-  };
-
-  const loadRepos = async () => {
-    setLoadingRepos(true);
-    try {
-      const r = await api<{ repos: typeof repos }>("/api/github/repos", { method: "POST", json: ghBody() });
-      setRepos(r.repos);
-    } catch (err) {
-      toast.error((err as Error).message);
-    } finally {
-      setLoadingRepos(false);
-    }
-  };
-
-  const loadBranches = async (repository: string) => {
-    try {
-      const r = await api<{ branches: string[] }>("/api/github/branches", { method: "POST", json: { ...ghBody(), repository } });
-      setBranches(r.branches);
-    } catch {
-      setBranches([]);
     }
   };
 
@@ -207,11 +138,6 @@ export function SettingsForm() {
       setLlmTest({ state: "error", message: (err as Error).message });
     }
   };
-
-  const filteredBoards = useMemo(() => {
-    const q = boardFilter.trim().toLowerCase();
-    return (boards ?? []).filter((b) => !q || b.name.toLowerCase().includes(q) || (b.projectKey ?? "").toLowerCase().includes(q) || String(b.id) === q);
-  }, [boards, boardFilter]);
 
   if (!form || !s) {
     return (
@@ -236,7 +162,7 @@ export function SettingsForm() {
       </Alert>
 
       {/* Jira */}
-      <Section icon={SquareKanban} title="Jira" description="Connection used to load boards, sprints and tickets (read-only).">
+      <Section icon={SquareKanban} title="Jira" description="Connection used to load boards, sprints and tickets (read-only). Boards are selected per project.">
         <div className="grid gap-4 md:grid-cols-2">
           <Field label="Jira base URL" hint="e.g. https://your-company.atlassian.net or https://jira.example.com">
             <Input value={form.jiraBaseUrl} onChange={(e) => set("jiraBaseUrl", e.target.value)} placeholder="https://your-company.atlassian.net" />
@@ -276,38 +202,6 @@ export function SettingsForm() {
         <TestRow label="Test connection" state={jiraTest} onTest={testJira} />
 
         <div className="grid gap-4 md:grid-cols-2">
-          <Field label="Board" hint={form.jiraBoardId ? `Selected: ${form.jiraBoardName || "Board"} (#${form.jiraBoardId})` : "Test the connection or load boards to choose one."}>
-            <div className="space-y-2">
-              <div className="flex gap-2">
-                <Input value={boardFilter} onChange={(e) => setBoardFilter(e.target.value)} placeholder="Filter boards…" disabled={!boards} />
-                <Button variant="outline" onClick={loadBoards} disabled={loadingBoards}>
-                  {loadingBoards && <Loader2 className="animate-spin" />} Load boards
-                </Button>
-              </div>
-              {boards && (
-                <div className="max-h-56 overflow-y-auto rounded-md border">
-                  {filteredBoards.length === 0 && <p className="p-3 text-xs text-muted-foreground">No boards found.</p>}
-                  {filteredBoards.map((b) => (
-                    <button
-                      key={b.id}
-                      type="button"
-                      onClick={() => setForm((f) => (f ? { ...f, jiraBoardId: b.id, jiraBoardName: b.name } : f))}
-                      className={cn(
-                        "flex w-full items-center gap-2 border-b px-3 py-1.5 text-left text-sm last:border-b-0 hover:bg-muted",
-                        form.jiraBoardId === b.id && "bg-muted font-medium",
-                      )}
-                    >
-                      <span className="flex-1 truncate">{b.name}</span>
-                      <span className="text-[11px] text-muted-foreground">
-                        {b.projectKey ?? ""} · {b.type} · #{b.id}
-                      </span>
-                      {form.jiraBoardId === b.id && <CheckCircle2 className="size-4 text-primary" />}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          </Field>
           <Field label="Acceptance criteria field (optional)" hint="Custom field id like customfield_10035. If empty, a field named “Acceptance Criteria”/“Akzeptanzkriterien” is detected automatically.">
             <Input value={form.jiraAcceptanceField} onChange={(e) => set("jiraAcceptanceField", e.target.value)} placeholder="customfield_10035" />
           </Field>
@@ -315,43 +209,13 @@ export function SettingsForm() {
       </Section>
 
       {/* GitHub */}
-      <Section icon={GitBranch} title="GitHub" description="Repository the agent analyses and where feature branches with the OpenSpec files are created.">
+      <Section icon={GitBranch} title="GitHub" description="Token used to read the project repositories and to create feature branches with the OpenSpec files. Repositories are configured per project.">
         <div className="grid gap-4 md:grid-cols-2">
-          <Field label="GitHub token" hint={s.hasGithubToken ? "A token is stored – leave blank to keep it." : "Fine-grained PAT with Contents: read & write on the repository."}>
+          <Field label="GitHub token" hint={s.hasGithubToken ? "A token is stored – leave blank to keep it." : "Fine-grained PAT (resource owner = the organisation that owns the repositories) with Contents: read & write, or a classic PAT with repo scope."}>
             <Input type="password" value={form.githubToken} onChange={(e) => set("githubToken", e.target.value)} placeholder={s.hasGithubToken ? "•••••••• (stored)" : "github_pat_…"} autoComplete="new-password" />
           </Field>
           <Field label="API URL (optional)" hint="Only for GitHub Enterprise Server, e.g. https://github.example.com/api/v3">
             <Input value={form.githubApiUrl} onChange={(e) => set("githubApiUrl", e.target.value)} placeholder="https://api.github.com" />
-          </Field>
-          <Field label="Repository" hint="owner/repo">
-            <div className="flex gap-2">
-              <Input
-                value={form.githubRepository}
-                onChange={(e) => set("githubRepository", e.target.value)}
-                onBlur={() => form.githubRepository.includes("/") && void loadBranches(form.githubRepository)}
-                placeholder="my-org/my-repo"
-                list="spechub-repos"
-              />
-              <Button variant="outline" onClick={loadRepos} disabled={loadingRepos}>
-                {loadingRepos && <Loader2 className="animate-spin" />} Load
-              </Button>
-            </div>
-            <datalist id="spechub-repos">
-              {(repos ?? []).map((r) => (
-                <option key={r.fullName} value={r.fullName}>
-                  {r.canPush ? "" : "(read-only)"}
-                </option>
-              ))}
-            </datalist>
-            {repos && <p className="mt-1 text-[11px] text-muted-foreground">{repos.length} repositories available – start typing to pick one.</p>}
-          </Field>
-          <Field label="Base branch" hint="Feature branches are created from this branch.">
-            <Input value={form.githubBaseBranch} onChange={(e) => set("githubBaseBranch", e.target.value)} placeholder="main" list="spechub-branches" />
-            <datalist id="spechub-branches">
-              {branches.map((b) => (
-                <option key={b} value={b} />
-              ))}
-            </datalist>
           </Field>
         </div>
         <TestRow label="Test connection" state={ghTest} onTest={testGithub} />

@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { Octokit } from "@octokit/rest";
 import { AppError } from "@/lib/errors";
 import { repoCacheDir } from "@/lib/paths";
-import { getGithubConfig, requireRepository, type GithubConfig } from "@/lib/settings";
+import { getGithubConfig, type GithubConfig } from "@/lib/settings";
 
 const execFileAsync = promisify(execFile);
 
@@ -177,6 +177,7 @@ async function pruneSnapshots(repoDir: string, keepSha: string, keep = 3) {
 /* ------------------------------------------------------------------ */
 
 export interface ExistingSpecLocation {
+  repository: string; // owner/repo
   source: "base-branch" | "branch";
   ref: string; // branch name
   path: string; // openspec/changes/<id> (may be inside archive/)
@@ -187,7 +188,9 @@ export interface ExistingSpecLocation {
 
 export interface ExistingDetection {
   specs: ExistingSpecLocation[];
-  branches: { name: string; url: string }[];
+  branches: { repository: string; name: string; url: string }[];
+  /** Repositories that could not be checked (multi-repository projects). */
+  errors?: string[];
 }
 
 function keyPattern(issueKey: string) {
@@ -213,7 +216,7 @@ export async function detectExisting(octokit: Octokit, ref: RepoRef, baseBranch:
       /* ignore */
     }
   }
-  const branches = [...branchNames].map((name) => ({ name, url: `${htmlUrl}/tree/${encodeURI(name)}` }));
+  const branches = [...branchNames].map((name) => ({ repository: ref.full, name, url: `${htmlUrl}/tree/${encodeURI(name)}` }));
 
   const specs: ExistingSpecLocation[] = [];
   const scan = async (branch: string, source: ExistingSpecLocation["source"]) => {
@@ -234,6 +237,7 @@ export async function detectExisting(octokit: Octokit, ref: RepoRef, baseBranch:
       if (seen.has(dir) || !pattern.test(m[2])) continue;
       seen.add(dir);
       specs.push({
+        repository: ref.full,
         source,
         ref: branch,
         path: dir,
@@ -336,8 +340,6 @@ export async function publishBranch(
     wrapGithubError(err, "creating the feature branch");
   }
 }
-
-export { requireRepository };
 
 export function parseRepo(full: string): RepoRef {
   const [owner, repo] = full.split("/");

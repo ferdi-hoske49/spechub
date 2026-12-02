@@ -12,6 +12,9 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Runtime data (repository snapshots, sandboxes, SQLite DB):
+    "data/**",
+    "src/generated/**",
   ]),
 ]);
 

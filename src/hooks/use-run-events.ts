@@ -13,8 +13,8 @@ export type ClientRunEvent =
   | { type: "validation"; valid: boolean; errors: number; warnings: number }
   | { type: "done"; status: "SUCCEEDED" | "FAILED" | "CANCELLED"; error?: string; at: string };
 
-/** Subscribes to the SSE stream of the agent run for a ticket. */
-export function useRunEvents(issueKey: string | null, enabled: boolean, onDone?: (e: Extract<ClientRunEvent, { type: "done" }>) => void) {
+/** Subscribes to the SSE stream of the agent run for a ticket. `specUrl` = /api/projects/<id>/tickets/<key>/spec */
+export function useRunEvents(specUrl: string | null, enabled: boolean, onDone?: (e: Extract<ClientRunEvent, { type: "done" }>) => void) {
   const [events, setEvents] = useState<ClientRunEvent[]>([]);
   const [connected, setConnected] = useState(false);
   const onDoneRef = useRef(onDone);
@@ -23,8 +23,8 @@ export function useRunEvents(issueKey: string | null, enabled: boolean, onDone?:
   }, [onDone]);
 
   useEffect(() => {
-    if (!issueKey || !enabled) return;
-    const es = new EventSource(`/api/tickets/${encodeURIComponent(issueKey)}/spec/events`);
+    if (!specUrl || !enabled) return;
+    const es = new EventSource(`${specUrl}/events`);
     let buffer: ClientRunEvent[] = [];
     let replaying = true;
     es.onopen = () => {
@@ -63,7 +63,7 @@ export function useRunEvents(issueKey: string | null, enabled: boolean, onDone?:
       es.close();
       setConnected(false);
     };
-  }, [issueKey, enabled]);
+  }, [specUrl, enabled]);
 
   return { events, connected };
 }

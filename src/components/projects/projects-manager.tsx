@@ -1,0 +1,437 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import Link from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import useSWR from "swr";
+import { toast } from "sonner";
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  FolderKanban,
+  GitBranch,
+  Loader2,
+  Plug,
+  Plus,
+  Save,
+  SquareKanban,
+  Trash2,
+  UserRound,
+  XCircle,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
+import { api, fetcher } from "@/lib/client/api";
+import { cn } from "@/lib/utils";
+import type { JiraBoard } from "@/lib/jira/types";
+import type { ProjectView } from "@/lib/projects";
+
+const NEW = "new";
+
+interface RepoRow {
+  fullName: string;
+  baseBranch: string;
+  check?: { state: "running" | "ok" | "error"; message?: string };
+}
+
+interface Form {
+  name: string;
+  jiraBoardId: number | null;
+  jiraBoardName: string;
+  onlyMyTickets: boolean;
+  repositories: RepoRow[];
+}
+
+type GithubRepo = { fullName: string; defaultBranch: string; canPush: boolean; private: boolean };
+
+const emptyForm: Form = { name: "", jiraBoardId: null, jiraBoardName: "", onlyMyTickets: true, repositories: [{ fullName: "", baseBranch: "main" }] };
+
+function toForm(p: ProjectView): Form {
+  return {
+    name: p.name,
+    jiraBoardId: p.jiraBoardId,
+    jiraBoardName: p.jiraBoardName,
+    onlyMyTickets: p.onlyMyTickets,
+    repositories: p.repositories.length ? p.repositories.map((r) => ({ ...r })) : [{ fullName: "", baseBranch: "main" }],
+  };
+}
+
+export function ProjectsManager() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const params = useSearchParams();
+  const projectsQ = useSWR<{ projects: ProjectView[] }>("/api/projects", fetcher, { revalidateOnFocus: false });
+  const projects = projectsQ.data?.projects;
+
+  const requested = params.get("id");
+  const selectedId = requested ?? projects?.[0]?.id ?? NEW;
+  const selected = projects?.find((p) => p.id === selectedId) ?? null;
+
+  const select = (id: string) => router.replace(`${pathname}?id=${encodeURIComponent(id)}`, { scroll: false });
+
+  if (!projects) {
+    return (
+      <div className="grid gap-6 md:grid-cols-[240px_1fr]">
+        <Skeleton className="h-48" />
+        <Skeleton className="h-96" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="grid items-start gap-6 md:grid-cols-[240px_1fr]">
+      <nav className="space-y-1 rounded-xl border bg-card p-2 shadow-xs">
+        {projects.map((p) => (
+          <button
+            key={p.id}
+            onClick={() => select(p.id)}
+            className={cn(
+              "flex w-full flex-col items-start rounded-md px-3 py-2 text-left hover:bg-muted",
+              p.id === selectedId && "bg-muted font-medium",
+            )}
+          >
+            <span className="w-full truncate text-sm">{p.name}</span>
+            <span className="w-full truncate text-[11px] font-normal text-muted-foreground">
+              {p.jiraBoardName || "no board"} · {p.repositories.length} repo{p.repositories.length === 1 ? "" : "s"}
+            </span>
+          </button>
+        ))}
+        <Button variant={selectedId === NEW ? "secondary" : "ghost"} size="sm" className="w-full justify-start" onClick={() => select(NEW)}>
+          <Plus /> New project
+        </Button>
+      </nav>
+
+      {selectedId === NEW || selected ? (
+        <ProjectEditor
+          key={selectedId}
+          project={selected}
+          onSaved={async (p) => {
+            await projectsQ.mutate();
+            if (!selected) select(p.id);
+          }}
+          onDeleted={async () => {
+            await projectsQ.mutate();
+            router.replace(pathname);
+          }}
+        />
+      ) : (
+        <p className="text-sm text-muted-foreground">Project not found.</p>
+      )}
+    </div>
+  );
+}
+
+function ProjectEditor({
+  project,
+  onSaved,
+  onDeleted,
+}: {
+  project: ProjectView | null;
+  onSaved: (p: ProjectView) => Promise<void>;
+  onDeleted: () => Promise<void>;
+}) {
+  const [form, setForm] = useState<Form>(() => (project ? toForm(project) : emptyForm));
+  const [saving, setSaving] = useState(false);
+  const [boards, setBoards] = useState<JiraBoard[] | null>(null);
+  const [boardFilter, setBoardFilter] = useState("");
+  const [loadingBoards, setLoadingBoards] = useState(false);
+  const [repos, setRepos] = useState<GithubRepo[] | null>(null);
+  const [loadingRepos, setLoadingRepos] = useState(false);
+  const [branches, setBranches] = useState<Record<string, string[]>>({});
+
+  const setRepo = (i: number, patch: Partial<RepoRow>) =>
+    setForm((f) => ({ ...f, repositories: f.repositories.map((r, j) => (j === i ? { ...r, ...patch } : r)) }));
+  const moveRepo = (i: number, dir: -1 | 1) =>
+    setForm((f) => {
+      const list = [...f.repositories];
+      const j = i + dir;
+      if (j < 0 || j >= list.length) return f;
+      [list[i], list[j]] = [list[j], list[i]];
+      return { ...f, repositories: list };
+    });
+
+  const loadBoards = async () => {
+    setLoadingBoards(true);
+    try {
+      const r = await api<{ boards: JiraBoard[] }>("/api/jira/boards", { method: "POST", json: {} });
+      setBoards(r.boards);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoadingBoards(false);
+    }
+  };
+
+  const loadRepos = async () => {
+    setLoadingRepos(true);
+    try {
+      const r = await api<{ repos: GithubRepo[] }>("/api/github/repos", { method: "POST", json: {} });
+      setRepos(r.repos);
+      if (!r.repos.length) toast.warning("The GitHub token has no access to any repository (check its resource owner / SSO authorisation).");
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoadingRepos(false);
+    }
+  };
+
+  const loadBranches = async (repository: string) => {
+    if (!repository.includes("/") || branches[repository]) return;
+    try {
+      const r = await api<{ branches: string[] }>("/api/github/branches", { method: "POST", json: { repository } });
+      setBranches((b) => ({ ...b, [repository]: r.branches }));
+    } catch {
+      /* shown by "Check" */
+    }
+  };
+
+  const checkRepo = async (i: number) => {
+    const row = form.repositories[i];
+    setRepo(i, { check: { state: "running" } });
+    try {
+      const r = await api<{ repo: { fullName: string; defaultBranch: string; canPush: boolean } | null; baseBranch: string; baseBranchExists: boolean | null }>(
+        "/api/settings/test-github",
+        { method: "POST", json: { repository: row.fullName, baseBranch: row.baseBranch } },
+      );
+      const problems: string[] = [];
+      if (r.repo && !r.repo.canPush) problems.push("no write access");
+      if (r.baseBranchExists === false) problems.push(`branch “${r.baseBranch}” not found (default: ${r.repo?.defaultBranch})`);
+      setRepo(i, {
+        check: problems.length ? { state: "error", message: problems.join(" · ") } : { state: "ok", message: `write access · ${r.baseBranch}` },
+      });
+      void loadBranches(row.fullName);
+    } catch (err) {
+      setRepo(i, { check: { state: "error", message: (err as Error).message } });
+    }
+  };
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const payload = {
+        name: form.name,
+        jiraBoardId: form.jiraBoardId,
+        jiraBoardName: form.jiraBoardName,
+        onlyMyTickets: form.onlyMyTickets,
+        repositories: form.repositories.filter((r) => r.fullName.trim()).map(({ fullName, baseBranch }) => ({ fullName, baseBranch })),
+      };
+      const saved = project
+        ? await api<ProjectView>(`/api/projects/${project.id}`, { method: "PUT", json: payload })
+        : await api<ProjectView>("/api/projects", { method: "POST", json: payload });
+      toast.success(project ? "Project saved" : "Project created");
+      setForm(toForm(saved));
+      await onSaved(saved);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!project) return;
+    const msg = project.changeCount
+      ? `Delete project “${project.name}” and its ${project.changeCount} local spec draft(s)? GitHub branches are not touched.`
+      : `Delete project “${project.name}”?`;
+    if (!window.confirm(msg)) return;
+    try {
+      await api(`/api/projects/${project.id}`, { method: "DELETE" });
+      toast.success("Project deleted");
+      await onDeleted();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  };
+
+  const filteredBoards = useMemo(() => {
+    const q = boardFilter.trim().toLowerCase();
+    return (boards ?? []).filter((b) => !q || b.name.toLowerCase().includes(q) || (b.projectKey ?? "").toLowerCase().includes(q) || String(b.id) === q);
+  }, [boards, boardFilter]);
+
+  return (
+    <div className="space-y-6">
+      <Section icon={FolderKanban} title={project ? project.name : "New project"} description="A project combines one Jira board with one or more GitHub repositories.">
+        <Field label="Name">
+          <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. DeveloperHub" />
+        </Field>
+      </Section>
+
+      <Section icon={SquareKanban} title="Jira board" description="Tickets are loaded live from this board, grouped by sprint.">
+        <Field label="Board" hint={form.jiraBoardId ? `Selected: ${form.jiraBoardName || "Board"} (#${form.jiraBoardId})` : "Load the boards of your Jira connection to choose one."}>
+          <div className="space-y-2">
+            <div className="flex gap-2">
+              <Input value={boardFilter} onChange={(e) => setBoardFilter(e.target.value)} placeholder="Filter boards…" disabled={!boards} />
+              <Button variant="outline" onClick={loadBoards} disabled={loadingBoards}>
+                {loadingBoards && <Loader2 className="animate-spin" />} Load boards
+              </Button>
+            </div>
+            {boards && (
+              <div className="max-h-56 overflow-y-auto rounded-md border">
+                {filteredBoards.length === 0 && <p className="p-3 text-xs text-muted-foreground">No boards found.</p>}
+                {filteredBoards.map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setForm((f) => ({ ...f, jiraBoardId: b.id, jiraBoardName: b.name, name: f.name || b.name }))}
+                    className={cn(
+                      "flex w-full items-center gap-2 border-b px-3 py-1.5 text-left text-sm last:border-b-0 hover:bg-muted",
+                      form.jiraBoardId === b.id && "bg-muted font-medium",
+                    )}
+                  >
+                    <span className="flex-1 truncate">{b.name}</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {b.projectKey ?? ""} · {b.type} · #{b.id}
+                    </span>
+                    {form.jiraBoardId === b.id && <CheckCircle2 className="size-4 text-primary" />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </Field>
+        <label className="flex cursor-pointer items-start gap-3 rounded-lg border p-3">
+          <Switch checked={form.onlyMyTickets} onCheckedChange={(v) => setForm({ ...form, onlyMyTickets: v })} className="mt-0.5" />
+          <span className="space-y-0.5">
+            <span className="flex items-center gap-1.5 text-sm font-medium">
+              <UserRound className="size-3.5" /> Only my tickets
+            </span>
+            <span className="block text-[11px] text-muted-foreground">
+              Show only issues assigned to the Jira account of the connection (<code>assignee = currentUser()</code>). Can be toggled in the workspace.
+            </span>
+          </span>
+        </label>
+      </Section>
+
+      <Section
+        icon={GitBranch}
+        title="Repositories"
+        description="The agent reads all repositories of the project. Specs and the feature branch are created in the target repository chosen per ticket – the first one is the default."
+      >
+        <div className="space-y-2">
+          {form.repositories.map((r, i) => (
+            <div key={i} className="space-y-1.5 rounded-lg border p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  value={r.fullName}
+                  onChange={(e) => setRepo(i, { fullName: e.target.value, check: undefined })}
+                  onBlur={() => void loadBranches(r.fullName.trim())}
+                  placeholder="owner/repo"
+                  list="spechub-repos"
+                  className="min-w-56 flex-[2]"
+                />
+                <Input
+                  value={r.baseBranch}
+                  onChange={(e) => setRepo(i, { baseBranch: e.target.value, check: undefined })}
+                  placeholder="main"
+                  list={`spechub-branches-${i}`}
+                  className="min-w-28 flex-1"
+                  title="Base branch"
+                />
+                <datalist id={`spechub-branches-${i}`}>
+                  {(branches[r.fullName.trim()] ?? []).map((b) => (
+                    <option key={b} value={b} />
+                  ))}
+                </datalist>
+                <Button variant="secondary" size="sm" onClick={() => void checkRepo(i)} disabled={!r.fullName.includes("/") || r.check?.state === "running"}>
+                  {r.check?.state === "running" ? <Loader2 className="animate-spin" /> : <Plug />} Check
+                </Button>
+                <Button variant="ghost" size="icon-sm" onClick={() => moveRepo(i, -1)} disabled={i === 0} title="Move up">
+                  <ArrowUp />
+                </Button>
+                <Button variant="ghost" size="icon-sm" onClick={() => moveRepo(i, 1)} disabled={i === form.repositories.length - 1} title="Move down">
+                  <ArrowDown />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => setForm((f) => ({ ...f, repositories: f.repositories.filter((_, j) => j !== i) }))}
+                  title="Remove repository"
+                >
+                  <Trash2 />
+                </Button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                {i === 0 && <span className="rounded bg-primary/10 px-1.5 py-0.5 font-medium text-primary">default target</span>}
+                <span className="text-muted-foreground">base branch: feature branches are created from it</span>
+                {r.check?.state === "ok" && (
+                  <span className="flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="size-3" /> {r.check.message}
+                  </span>
+                )}
+                {r.check?.state === "error" && (
+                  <span className="flex items-center gap-1 text-red-600">
+                    <XCircle className="size-3 shrink-0" /> {r.check.message}
+                  </span>
+                )}
+              </div>
+            </div>
+          ))}
+          <datalist id="spechub-repos">
+            {(repos ?? []).map((r) => (
+              <option key={r.fullName} value={r.fullName}>
+                {r.canPush ? "" : "(read-only)"}
+              </option>
+            ))}
+          </datalist>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => setForm((f) => ({ ...f, repositories: [...f.repositories, { fullName: "", baseBranch: "main" }] }))}>
+              <Plus /> Add repository
+            </Button>
+            <Button variant="ghost" size="sm" onClick={loadRepos} disabled={loadingRepos}>
+              {loadingRepos && <Loader2 className="animate-spin" />} Load my GitHub repositories
+            </Button>
+            {repos && <span className="text-[11px] text-muted-foreground">{repos.length} repositories available – start typing in a repository field.</span>}
+          </div>
+        </div>
+      </Section>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <Button onClick={() => void save()} disabled={saving}>
+          {saving ? <Loader2 className="animate-spin" /> : <Save />} {project ? "Save project" : "Create project"}
+        </Button>
+        {project && (
+          <Button asChild variant="outline">
+            <Link href={`/?project=${encodeURIComponent(project.id)}`}>Open in workspace</Link>
+          </Button>
+        )}
+        <span className="flex-1" />
+        {project && (
+          <Button variant="ghost" className="text-red-600 hover:text-red-700" onClick={() => void remove()}>
+            <Trash2 /> Delete project
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Section({ icon: Icon, title, description, children }: { icon: typeof GitBranch; title: string; description: string; children: React.ReactNode }) {
+  return (
+    <section className="space-y-4 rounded-xl border bg-card p-5 shadow-xs">
+      <div className="flex items-start gap-3">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted">
+          <Icon className="size-4" />
+        </span>
+        <div>
+          <h2 className="font-semibold">{title}</h2>
+          <p className="text-xs text-muted-foreground">{description}</p>
+        </div>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <div className="space-y-1.5">
+      <Label className="text-xs">{label}</Label>
+      {children}
+      {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
+    </div>
+  );
+}

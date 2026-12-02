@@ -26,6 +26,8 @@ export interface TicketGroup {
 export interface BoardTickets {
   board: { id: number; name: string; type: string };
   groups: TicketGroup[];
+  /** true = only issues assigned to the authenticated Jira account. */
+  onlyMine: boolean;
   loadedAt: string;
 }
 

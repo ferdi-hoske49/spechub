@@ -3,6 +3,8 @@ import type { ArtifactInstruction } from "@/lib/openspec/cli";
 
 export interface PromptRepoContext {
   repository: string;
+  /** true = the specs are written to this repository; false = read-only context repository. */
+  target: boolean;
   baseBranch: string;
   commitSha: string;
   topLevel: string[];
@@ -11,7 +13,7 @@ export interface PromptRepoContext {
   conventionFiles: string[];
 }
 
-export function buildSystemPrompt(opts: { changeId: string; instructions: ArtifactInstruction[]; schemaName: string }): string {
+export function buildSystemPrompt(opts: { changeId: string; instructions: ArtifactInstruction[]; schemaName: string; multiRepo?: boolean }): string {
   const artifactBlocks = opts.instructions
     .map(
       (a) => `<artifact id="${a.artifactId}" output="${a.outputPath}"${a.dependencies.length ? ` requires="${a.dependencies.join(",")}"` : ""}>
@@ -31,7 +33,12 @@ ${a.template.trim()}
 - You work ONLY on an isolated draft of the change \`openspec/changes/${opts.changeId}/\`. You cannot modify the code base, run shell commands, push to Git or ask the user questions mid-run. Use the provided tools.
 - Paths for write_spec / delete_spec are relative to the change directory: \`proposal.md\`, \`design.md\`, \`tasks.md\`, \`specs/<capability-path>/spec.md\` (and \`.openspec.yaml\` only when needed, e.g. \`skip_specs: true\`).
 - The repository tools operate on a read-only snapshot of the base branch.
-- The OpenSpec instructions below mention CLI commands like \`openspec list --specs\` or \`openspec show\`. They are not available to you – use \`read_specs\` with scope "repository" and \`read_repository_file\` instead. "Run openspec validate" means calling \`validate_specs\`.
+${
+  opts.multiRepo
+    ? `- This project consists of SEVERAL repositories. The change is created in the TARGET repository (default of every repository tool); the other repositories are read-only context – pass their name as \`repository\` to the repository tools. Explore every repository the ticket plausibly touches (e.g. frontend AND backend) and make design.md and tasks.md explicit about which repository each change and task belongs to (prefix file paths with the repository name when they are not in the target repository). Existing OpenSpec capabilities and validation refer to the target repository.
+`
+    : ""
+}- The OpenSpec instructions below mention CLI commands like \`openspec list --specs\` or \`openspec show\`. They are not available to you – use \`read_specs\` with scope "repository" and \`read_repository_file\` instead. "Run openspec validate" means calling \`validate_specs\`.
 
 # Working principles
 1. **Be repository-aware.** Before writing, explore the code base: project layout, tech stack, conventions (README, AGENTS.md, CLAUDE.md, CONTRIBUTING, openspec/config.yaml), the modules, APIs, data models and tests that the ticket touches, and the existing OpenSpec capabilities. Ground design.md and tasks.md in real file paths, modules, commands and patterns you have verified. If something does not exist yet, say explicitly that it must be created. Never reference files or APIs you have not seen.
@@ -52,7 +59,7 @@ ${artifactBlocks}`;
 }
 
 function repoBlock(r: PromptRepoContext): string {
-  return `<repository>
+  return `<repository role="${r.target ? "target" : "context (read-only)"}">
 Repository: ${r.repository}
 Base branch: ${r.baseBranch} @ ${r.commitSha.slice(0, 12)}
 Top-level entries: ${r.topLevel.join(", ") || "(empty)"}
@@ -65,7 +72,7 @@ ${r.openspecConfig ? `openspec/config.yaml:\n${r.openspecConfig.trim()}` : "open
 export function buildGeneratePrompt(opts: {
   changeId: string;
   ticketText: string;
-  repo: PromptRepoContext;
+  repos: PromptRepoContext[];
   existingDraft: { filePath: string; content: string }[];
 }): string {
   const draft = opts.existingDraft.length
@@ -77,10 +84,10 @@ export function buildGeneratePrompt(opts: {
 ${opts.ticketText}
 </jira_ticket>
 
-${repoBlock(opts.repo)}
+${opts.repos.map(repoBlock).join("\n\n")}
 ${draft}
 Suggested plan:
-1. Explore the repository and the existing specs relevant to this ticket (aim for focused exploration, not reading everything).
+1. Explore the ${opts.repos.length > 1 ? "repositories" : "repository"} and the existing specs relevant to this ticket (aim for focused exploration, not reading everything).
 2. Write proposal.md (capabilities!), then one spec delta per capability, then design.md (including Assumptions and Open Questions), then tasks.md.
 3. Call validate_specs and fix all errors.
 4. Reply with the short summary.`;
@@ -90,7 +97,7 @@ export function buildRefinePrompt(opts: {
   changeId: string;
   instruction: string;
   ticketText: string;
-  repo: PromptRepoContext;
+  repos: PromptRepoContext[];
   artifacts: { filePath: string; content: string }[];
 }): string {
   return `Revise the existing OpenSpec change \`${opts.changeId}\` according to the change request below.
@@ -103,7 +110,7 @@ ${opts.instruction}
 ${opts.ticketText}
 </jira_ticket>
 
-${repoBlock(opts.repo)}
+${opts.repos.map(repoBlock).join("\n\n")}
 
 <current_artifacts>
 ${opts.artifacts.map((a) => `=== ${a.filePath} ===\n${a.content}`).join("\n\n")}

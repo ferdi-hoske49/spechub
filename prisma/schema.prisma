@@ -15,17 +15,13 @@ model Settings {
   id Int @id @default(1)
 
   jiraBaseUrl          String?
-  jiraAuthType         String  @default("cloud") // "cloud" (email + API token, Basic) | "datacenter" (PAT, Bearer)
+  jiraAuthType         String  @default("cloud") // "cloud" (Basic) | "datacenter" (PAT, Bearer) | "crowd" (SSO session cookie)
   jiraEmail            String?
   jiraTokenEnc         String?
-  jiraBoardId          Int?
-  jiraBoardName        String?
   jiraAcceptanceField  String? // optional custom field id, e.g. customfield_10035
 
   githubApiUrl         String? // optional, for GitHub Enterprise Server
   githubTokenEnc       String?
-  githubRepository     String? // "owner/repo"
-  githubBaseBranch     String  @default("main")
 
   llmProvider          String? // pi-ai provider id, e.g. "anthropic"
   llmModel             String? // model id, e.g. "claude-sonnet-4-5"
@@ -38,9 +34,39 @@ model Settings {
   updatedAt DateTime @updatedAt
 }
 
-/// One OpenSpec change per Jira ticket and repository.
+/// A project = one Jira board + one or more GitHub repositories.
+model Project {
+  id            String  @id @default(cuid())
+  name          String
+  jiraBoardId   Int?
+  jiraBoardName String?
+  onlyMyTickets Boolean @default(true) // board filter: assignee = currentUser()
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  repositories ProjectRepository[]
+  changes      SpecChange[]
+}
+
+/// Repositories of a project. The first one (lowest position) is the default target for new specs;
+/// all of them are readable by the agent as context.
+model ProjectRepository {
+  id         String @id @default(cuid())
+  projectId  String
+  fullName   String // owner/repo
+  baseBranch String @default("main")
+  position   Int    @default(0)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, fullName])
+}
+
+/// One OpenSpec change per Jira ticket and project (written to one target repository of the project).
 model SpecChange {
   id                 String  @id @default(cuid())
+  projectId          String
   jiraIssueId        String
   issueKey           String
   changeId           String // OpenSpec change folder name, e.g. dev-142-api-key-management
@@ -61,10 +87,12 @@ model SpecChange {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  project   Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
   artifacts SpecArtifact[]
   runs      AgentRun[]
 
-  @@unique([repository, issueKey])
+  @@unique([projectId, issueKey])
+  @@index([repository, issueKey])
 }
 
 model SpecArtifact {
