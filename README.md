@@ -1,0 +1,112 @@
+# SpecHub – PoC v0.1
+
+**Jira-Ticket → repository-aware OpenSpec Change → GitHub Feature Branch → Coding Agent.**
+
+SpecHub lädt Tickets eines Jira-Boards, lässt einen [Pi](https://github.com/badlogic/pi-mono)-Agenten Ticket und Codebase analysieren und daraus einen [OpenSpec](https://github.com/Fission-AI/OpenSpec)-Change (`proposal.md`, Spec-Deltas, `design.md`, `tasks.md`) erzeugen. Die Specs werden mit der OpenSpec CLI validiert, können per natürlicher Sprache überarbeitet werden und landen per Klick als einzelner Commit in einem Feature Branch – bereit für Claude Code, Codex oder Copilot.
+
+```
+Configure → Explore → Select → Generate Specs → Refine → Create Branch → Handover
+```
+
+## Schnellstart
+
+```bash
+npm install                 # generiert auch den Prisma Client
+cp .env.example .env        # optional: LLM-/AWS-Defaults setzen
+npm run dev                 # wendet Migrationen an und startet http://localhost:3000
+```
+
+Dann unter **Settings** Jira, GitHub und LLM konfigurieren (jeweils mit „Test connection“), Board wählen, speichern.
+
+### Demo ohne Zugangsdaten (Mock-Services)
+
+```bash
+npm run mock    # Jira :4010, GitHub :4011, scripted LLM :4012
+```
+
+Settings: Jira `http://localhost:4010` (beliebige E-Mail/Token), GitHub API URL `http://localhost:4011` (beliebiger Token), Repository `acme/shop`, LLM-Provider `openai-compatible`, Base URL `http://localhost:4012/v1`, Model `mock-spec-agent`. Der Mock-GitHub hält Branches nur im Speicher. Jira/GitHub-Mocks lassen sich auch mit echtem LLM (z. B. Bedrock) kombinieren.
+
+## Konfiguration
+
+| Bereich | Hinweise |
+| --- | --- |
+| **Jira** | Cloud: E-Mail + API-Token (Basic). Server/Data Center: Personal Access Token (Bearer). Akzeptanzkriterien werden aus einem Feld „Acceptance Criteria“/„Akzeptanzkriterien“ erkannt oder über eine Custom-Field-ID gesetzt. Nur lesend – kein Write-back. |
+| **GitHub** | Fine-grained PAT mit *Contents: Read & write* auf dem Ziel-Repo. GitHub Enterprise über „API URL“. Base Branch default `main`. |
+| **LLM** | Default **Amazon Bedrock** (`eu.anthropic.claude-sonnet-4-6`, `eu-central-1`). Alle Pi-Provider (Anthropic, OpenAI, Azure, OpenRouter, …) sowie beliebige OpenAI-kompatible Endpunkte sind wählbar. |
+
+### Amazon Bedrock
+
+Authentifizierung über eine der folgenden Varianten:
+
+1. **Bedrock API Key** in den Settings (wird verschlüsselt gespeichert) oder `AWS_BEARER_TOKEN_BEDROCK`.
+2. **AWS-Profil / SSO**: Profilname in den Settings oder `AWS_PROFILE` (vorher `aws sso login --profile …`).
+3. **IAM-Credentials / Rolle**: `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, ECS-/EKS-/EC2-Rollen – Standard-AWS-Credential-Chain.
+
+Region über die Settings oder `AWS_REGION`. In EU-Regionen die `eu.*`-Inference-Profile verwenden.
+
+### Umgebungsvariablen
+
+Siehe [`.env.example`](.env.example). Wichtig: `SPECHUB_SECRET_KEY` (32 Byte, base64/hex) für die Token-Verschlüsselung – ohne Angabe wird einmalig `data/secret.key` erzeugt.
+
+## Docker
+
+```bash
+docker compose up --build    # http://127.0.0.1:3000, Daten im Volume spechub-data
+```
+
+Der Port ist bewusst nur an `127.0.0.1` gebunden. `~/.aws` wird für Bedrock-Profile/SSO in den Container gemountet.
+
+> ⚠️ **Keine Authentifizierung im PoC.** Wer die App erreicht, kann über die hinterlegten Tokens auf Jira und GitHub zugreifen. Nur lokal oder hinter einem geschützten Unternehmenszugang betreiben.
+
+## Funktionsweise
+
+### Status pro Ticket
+
+| Status | Aktion |
+| --- | --- |
+| No Specs | **Create Specs** (plus Erkennung bereits vorhandener Specs/Branches im Repo mit Import) |
+| Generating | Live-Agent-Log (SSE), Cancel |
+| Draft | Specs ansehen (Rendered/Source/Diff), **Update Specs**, Validate, **Undo last change**, **Create Branch** |
+| Published | **Open GitHub Branch** + Handover-Snippet |
+| Error | **Retry** |
+
+### Agent
+
+Pi-Agent (`@mariozechner/pi-agent-core`) mit einem kleinen, isolierten Tool-Set:
+
+| Tool | Zweck |
+| --- | --- |
+| `get_jira_issue` | Ticket-Kontext (auch Parent/verlinkte Tickets) |
+| `list_repository_files`, `read_repository_file`, `search_repository` | Read-only Snapshot des Base Branch (Tarball via GitHub API) |
+| `read_specs` | Draft-Artefakte bzw. bestehende `openspec/specs` des Repos |
+| `write_spec`, `delete_spec` | Artefakte im Draft (DB) – nie direkt im Repo |
+| `validate_specs` | `openspec validate` in einer Sandbox mit den bestehenden Repo-Specs |
+
+Die OpenSpec-Artefakt-Instruktionen werden zur Laufzeit per `openspec instructions` aus dem Schema des Repos geholt. Nach jedem Lauf validiert das Backend erneut und lässt den Agenten bei Fehlern bis zu zweimal nachbessern. Fehlende Informationen landen als **Assumptions** / **Open Questions** in `design.md`.
+
+**Refinement** ist kein Chat: Jeder Lauf erhält Ticket, aktuelle Specs, Repo-Kontext und die neue Anweisung. **Undo** setzt alle Dateien eines Laufs auf den vorherigen Stand zurück (einstufig).
+
+### Publishing
+
+Deterministischer Backend-Code (Octokit): validieren → Branch `feature/<KEY>-<slug>` vom Base Branch → ein Commit `docs(spec): add OpenSpec for <KEY>` mit `openspec/changes/<change-id>/**` (plus `openspec/config.yaml`, falls im Repo nicht vorhanden). Existierende Branches werden erkannt und nie überschrieben.
+
+## Projektstruktur
+
+```
+src/
+├── app/                  # Next.js App Router: Workspace (/), Settings, API-Routen (/api/**)
+├── components/           # ticket-sidebar, ticket-details, spec-viewer, spec-refinement, agent-activity, settings
+└── lib/
+    ├── jira/             # REST-Client, Wiki→Markdown
+    ├── github/           # Octokit: Snapshot, Erkennung, Publish
+    ├── agent/            # runtime.ts, tools/, prompts/, model.ts, events.ts (SSE-Registry)
+    ├── openspec/         # CLI-Wrapper: Sandbox, Validierung, Instruktionen
+    ├── specs/            # Lifecycle-Service, Artefakte + Undo
+    └── db/               # Prisma (SQLite, better-sqlite3 Adapter)
+prisma/schema.prisma      # Settings, SpecChange, SpecArtifact, AgentRun
+scripts/mock-services.mjs # Offline-Mocks für Demo & E2E
+```
+
+## Bewusst nicht enthalten
+
+SSO, Multi-User, Rollen, Review-Workflow, Pull Requests, Jira Write-back, Multi-Repo, Job-Queue, RAG – siehe PoC-Spezifikation. Laufende Agent-Runs leben im Node-Prozess; ein Neustart markiert sie als unterbrochen (Retry möglich).

@@ -1,0 +1,433 @@
+#!/usr/bin/env node
+/**
+ * Offline mock services for local demos and end-to-end tests of SpecHub.
+ *
+ *   Jira  (REST v2 + Agile)          http://localhost:4010
+ *   GitHub (REST subset for Octokit) http://localhost:4011
+ *   LLM   (OpenAI-compatible, scripted spec agent) http://localhost:4012/v1
+ *
+ * Usage: node scripts/mock-services.mjs
+ * Settings: Jira URL http://localhost:4010 (any e-mail/token), GitHub API URL http://localhost:4011 (any token),
+ * repository acme/shop, provider "openai-compatible", base URL http://localhost:4012/v1, model "mock-spec-agent", API key "x".
+ */
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+const JIRA_PORT = Number(process.env.MOCK_JIRA_PORT ?? 4010);
+const GH_PORT = Number(process.env.MOCK_GITHUB_PORT ?? 4011);
+const LLM_PORT = Number(process.env.MOCK_LLM_PORT ?? 4012);
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function send(res, status, body, headers = {}) {
+  const isBuf = Buffer.isBuffer(body);
+  res.writeHead(status, { "Content-Type": isBuf ? "application/octet-stream" : "application/json", ...headers });
+  res.end(isBuf ? body : JSON.stringify(body));
+}
+async function readBody(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const raw = Buffer.concat(chunks).toString("utf8");
+  try {
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+const sha1 = (s) => crypto.createHash("sha1").update(s).digest("hex");
+
+/* ------------------------------------------------------------------ */
+/* Jira                                                                */
+/* ------------------------------------------------------------------ */
+
+const AC_FIELD = "customfield_10035";
+const issues = {
+  "DEV-142": {
+    summary: "API key management for integrations",
+    type: "Story",
+    status: ["In Progress", "indeterminate"],
+    description:
+      "h2. Context\nPartners integrate with our shop via the REST API. Today they use the credentials of a *real user*, which is a security risk.\n\nh2. Goal\nAdmins can create, list and revoke API keys for integrations.\n* A key is shown only once after creation\n* Keys can be revoked at any time\n* Requests with a revoked key are rejected with {{401}}\n\nSee [API guidelines|https://example.com/api-guidelines].",
+    ac: "# Admin can create an API key with a name\n# The plain key is shown exactly once\n# Admin can revoke a key; revoked keys are rejected with 401\n# Keys are stored hashed",
+    sprint: 10,
+  },
+  "DEV-143": {
+    summary: "Show order history on the account page",
+    type: "Story",
+    status: ["To Do", "new"],
+    description: "Customers want to see their past orders on the account page, newest first, paginated (20 per page).",
+    ac: null,
+    sprint: 10,
+  },
+  "DEV-150": {
+    summary: "Fix rounding of VAT in invoices",
+    type: "Bug",
+    status: ["To Do", "new"],
+    description: "VAT is rounded per line item instead of per invoice total. Expected: round on total (see accounting rules).",
+    ac: "* VAT is calculated on the invoice total\n* Existing invoices are not changed",
+    sprint: 11,
+  },
+  "DEV-160": {
+    summary: "Newsletter double opt-in",
+    type: "Story",
+    status: ["Backlog", "new"],
+    description: "GDPR requires double opt-in for newsletter subscriptions.",
+    ac: null,
+    sprint: null,
+  },
+  "DEV-120": {
+    summary: "Login rate limiting",
+    type: "Story",
+    status: ["Done", "done"],
+    description: "Limit failed login attempts to 5 per 15 minutes per account.",
+    ac: null,
+    sprint: 9,
+  },
+};
+const sprints = [
+  { id: 9, name: "Sprint 9", state: "closed", startDate: "2026-11-03T08:00:00Z", endDate: "2026-11-17T16:00:00Z", completeDate: "2026-11-17T16:00:00Z" },
+  { id: 10, name: "Sprint 10", state: "active", startDate: "2026-11-24T08:00:00Z", endDate: "2026-12-08T16:00:00Z" },
+  { id: 11, name: "Sprint 11", state: "future", startDate: null, endDate: null },
+];
+let idCounter = 10000;
+const issueIds = Object.fromEntries(Object.keys(issues).map((k) => [k, String(idCounter++)]));
+
+function issueJson(key, full = false) {
+  const i = issues[key];
+  const fields = {
+    summary: i.summary,
+    status: { name: i.status[0], statusCategory: { key: i.status[1] } },
+    issuetype: { name: i.type, subtask: false, iconUrl: null },
+    priority: { name: "Medium" },
+    assignee: { displayName: "Alex Example" },
+    updated: "2026-11-30T10:00:00.000+0000",
+  };
+  if (full) {
+    Object.assign(fields, {
+      description: i.description,
+      [AC_FIELD]: i.ac,
+      labels: ["integration"],
+      components: [{ name: "backend" }],
+      reporter: { displayName: "Pat Product" },
+      created: "2026-11-20T10:00:00.000+0000",
+      subtasks: [],
+      issuelinks: [],
+      fixVersions: [],
+      comment: {
+        comments:
+          key === "DEV-142" ? [{ author: { displayName: "Sam Dev" }, created: "2026-11-25T09:00:00.000+0000", body: "Should keys expire? Not decided yet." }] : [],
+      },
+      customfield_10020: i.sprint ? [{ name: sprints.find((s) => s.id === i.sprint).name }] : null,
+    });
+  }
+  return { id: issueIds[key], key, fields };
+}
+
+const jira = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://localhost:${JIRA_PORT}`);
+  const p = url.pathname;
+  if (!req.headers.authorization) return send(res, 401, { errorMessages: ["Missing credentials"] });
+  if (p === "/rest/api/2/myself") return send(res, 200, { displayName: "Mock User", emailAddress: "mock@example.com" });
+  if (p === "/rest/agile/1.0/board") return send(res, 200, { isLast: true, values: [{ id: 1, name: "DEV Scrum Board", type: "scrum", location: { projectKey: "DEV" } }] });
+  if (p === "/rest/agile/1.0/board/1") return send(res, 200, { id: 1, name: "DEV Scrum Board", type: "scrum" });
+  if (p === "/rest/agile/1.0/board/1/sprint") return send(res, 200, { isLast: true, values: sprints });
+  let m = p.match(/^\/rest\/agile\/1\.0\/board\/1\/sprint\/(\d+)\/issue$/);
+  if (m) {
+    const list = Object.keys(issues).filter((k) => issues[k].sprint === Number(m[1]));
+    return send(res, 200, { startAt: 0, total: list.length, issues: list.map((k) => issueJson(k)) });
+  }
+  if (p === "/rest/agile/1.0/board/1/backlog") {
+    const list = Object.keys(issues).filter((k) => issues[k].sprint === null);
+    return send(res, 200, { startAt: 0, total: list.length, issues: list.map((k) => issueJson(k)) });
+  }
+  m = p.match(/^\/rest\/api\/2\/issue\/([A-Z]+-\d+)$/);
+  if (m) {
+    if (!issues[m[1]]) return send(res, 404, { errorMessages: ["Issue does not exist"] });
+    return send(res, 200, { ...issueJson(m[1], true), names: { [AC_FIELD]: "Acceptance Criteria", customfield_10020: "Sprint" } });
+  }
+  send(res, 404, { errorMessages: [`Mock: no route ${p}`] });
+});
+
+/* ------------------------------------------------------------------ */
+/* GitHub                                                              */
+/* ------------------------------------------------------------------ */
+
+const OWNER = "acme";
+const REPO = "shop";
+const baseFiles = {
+  "README.md": "# Acme Shop\n\nNode.js + Express shop backend with a React frontend.\n\n## Development\n\n- `npm test` runs vitest\n- `npm run dev` starts the server\n",
+  "AGENTS.md": "# Agent instructions\n\n- TypeScript strict mode\n- Every feature needs vitest unit tests next to the code (`*.test.ts`)\n- Database access only via `src/server/db/` repositories\n",
+  "package.json": JSON.stringify({ name: "acme-shop", scripts: { dev: "tsx src/server/index.ts", test: "vitest run" }, dependencies: { express: "^5", "better-sqlite3": "^11" } }, null, 2) + "\n",
+  "src/server/index.ts": "import express from 'express';\nimport { authRouter } from './routes/auth';\nimport { ordersRouter } from './routes/orders';\n\nconst app = express();\napp.use(express.json());\napp.use('/api/auth', authRouter);\napp.use('/api/orders', ordersRouter);\napp.listen(3000);\n",
+  "src/server/routes/auth.ts": "import { Router } from 'express';\nimport { requireUser } from '../middleware/auth';\n\nexport const authRouter = Router();\nauthRouter.post('/login', async (req, res) => { /* session login */ res.json({ ok: true }); });\nauthRouter.get('/me', requireUser, (req, res) => res.json(req.user));\n",
+  "src/server/middleware/auth.ts": "import type { Request, Response, NextFunction } from 'express';\n\n/** Session based authentication. */\nexport function requireUser(req: Request, res: Response, next: NextFunction) {\n  if (!req.session?.user) return res.status(401).json({ error: 'unauthorized' });\n  req.user = req.session.user;\n  next();\n}\n\nexport function requireAdmin(req: Request, res: Response, next: NextFunction) {\n  if (req.user?.role !== 'admin') return res.status(403).json({ error: 'forbidden' });\n  next();\n}\n",
+  "src/server/routes/orders.ts": "import { Router } from 'express';\nexport const ordersRouter = Router();\n",
+  "src/server/db/users.ts": "export interface User { id: string; email: string; role: 'admin' | 'customer' }\n",
+  "src/server/db/migrations/001_init.sql": "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL);\n",
+  "openspec/config.yaml": "schema: spec-driven\n\ncontext: |\n  Backend: Express 5 + SQLite. Tests: vitest.\n",
+  "openspec/specs/user-auth/spec.md":
+    "# user-auth Specification\n\n## Purpose\n\nAuthenticates shop users via sessions and authorizes admin-only operations.\n\n## Requirements\n\n### Requirement: Session login\nThe system SHALL authenticate users with e-mail and password and create a session.\n\n#### Scenario: Valid credentials\n- **WHEN** a user logs in with valid credentials\n- **THEN** a session is created\n\n### Requirement: Admin authorization\nThe system SHALL restrict admin endpoints to users with role admin.\n\n#### Scenario: Non-admin\n- **WHEN** a customer calls an admin endpoint\n- **THEN** the system responds with 403\n",
+};
+
+const ghState = {
+  blobs: new Map(), // sha -> content
+  trees: new Map(), // sha -> [{path, sha, type}]
+  commits: new Map(), // sha -> { tree, parents, message }
+  refs: new Map(), // "heads/main" -> sha
+};
+function makeTree(files) {
+  const entries = Object.entries(files).map(([p, content]) => {
+    const sha = sha1("blob" + content);
+    ghState.blobs.set(sha, content);
+    return { path: p, type: "blob", sha, mode: "100644" };
+  });
+  const sha = sha1("tree" + JSON.stringify(entries));
+  ghState.trees.set(sha, entries);
+  return sha;
+}
+function filesOfTree(treeSha) {
+  const out = {};
+  for (const e of ghState.trees.get(treeSha) ?? []) out[e.path] = ghState.blobs.get(e.sha);
+  return out;
+}
+{
+  const tree = makeTree(baseFiles);
+  const commit = sha1("commit-initial");
+  ghState.commits.set(commit, { tree, parents: [], message: "initial" });
+  ghState.refs.set("heads/main", commit);
+}
+function recursiveTree(treeSha) {
+  const files = ghState.trees.get(treeSha) ?? [];
+  const dirs = new Set();
+  for (const f of files) {
+    const parts = f.path.split("/");
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+  }
+  return [...[...dirs].map((d) => ({ path: d, type: "tree", sha: sha1("dir" + d), mode: "040000" })), ...files];
+}
+const tarballCache = new Map();
+function tarball(commitSha) {
+  if (tarballCache.has(commitSha)) return tarballCache.get(commitSha);
+  const c = ghState.commits.get(commitSha);
+  const files = filesOfTree(c.tree);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mock-gh-"));
+  const top = `${OWNER}-${REPO}-${commitSha.slice(0, 7)}`;
+  for (const [p, content] of Object.entries(files)) {
+    const abs = path.join(tmp, top, p);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content);
+  }
+  const out = path.join(tmp, "repo.tar.gz");
+  execFileSync("tar", ["-czf", out, "-C", tmp, top]);
+  const buf = fs.readFileSync(out);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  tarballCache.set(commitSha, buf);
+  return buf;
+}
+const repoJson = () => ({
+  full_name: `${OWNER}/${REPO}`,
+  name: REPO,
+  owner: { login: OWNER },
+  default_branch: "main",
+  private: true,
+  html_url: `http://localhost:${GH_PORT}/${OWNER}/${REPO}`,
+  permissions: { push: true, pull: true, admin: false },
+});
+
+const github = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://localhost:${GH_PORT}`);
+  const p = decodeURIComponent(url.pathname);
+  const method = req.method;
+  if (!req.headers.authorization) return send(res, 401, { message: "Requires authentication" });
+  if (p === "/user") return send(res, 200, { login: "mock-user" });
+  if (p === "/user/repos") return send(res, 200, [repoJson()]);
+  const prefix = `/repos/${OWNER}/${REPO}`;
+  if (!p.startsWith(prefix)) return send(res, 404, { message: "Not Found" });
+  const rest = p.slice(prefix.length);
+  if (rest === "" && method === "GET") return send(res, 200, repoJson());
+  if (rest === "/branches") return send(res, 200, [...ghState.refs.keys()].filter((r) => r.startsWith("heads/")).map((r) => ({ name: r.slice(6) })));
+  let m = rest.match(/^\/git\/ref\/(.+)$/);
+  if (m && method === "GET") {
+    const sha = ghState.refs.get(m[1]);
+    return sha ? send(res, 200, { ref: `refs/${m[1]}`, object: { sha, type: "commit" } }) : send(res, 404, { message: "Not Found" });
+  }
+  m = rest.match(/^\/git\/matching-refs\/(.+)$/);
+  if (m) return send(res, 200, [...ghState.refs.entries()].filter(([r]) => r.startsWith(m[1])).map(([r, sha]) => ({ ref: `refs/${r}`, object: { sha } })));
+  m = rest.match(/^\/tarball\/(.+)$/);
+  if (m) {
+    const sha = ghState.commits.has(m[1]) ? m[1] : ghState.refs.get(`heads/${m[1]}`);
+    if (!sha) return send(res, 404, { message: "Not Found" });
+    return send(res, 200, tarball(sha), { "Content-Type": "application/x-gzip" });
+  }
+  m = rest.match(/^\/git\/trees\/([0-9a-f]+)$/);
+  if (m && method === "GET") {
+    let treeSha = m[1];
+    if (ghState.commits.has(treeSha)) treeSha = ghState.commits.get(treeSha).tree;
+    if (!ghState.trees.has(treeSha)) return send(res, 404, { message: "Not Found" });
+    return send(res, 200, { sha: treeSha, tree: url.searchParams.get("recursive") ? recursiveTree(treeSha) : ghState.trees.get(treeSha), truncated: false });
+  }
+  m = rest.match(/^\/git\/blobs\/([0-9a-f]+)$/);
+  if (m) {
+    const content = ghState.blobs.get(m[1]);
+    return content === undefined ? send(res, 404, { message: "Not Found" }) : send(res, 200, { sha: m[1], encoding: "base64", content: Buffer.from(content).toString("base64") });
+  }
+  m = rest.match(/^\/git\/commits\/([0-9a-f]+)$/);
+  if (m && method === "GET") {
+    const c = ghState.commits.get(m[1]);
+    return c ? send(res, 200, { sha: m[1], tree: { sha: c.tree }, parents: c.parents.map((sha) => ({ sha })), message: c.message }) : send(res, 404, { message: "Not Found" });
+  }
+  if (rest === "/git/trees" && method === "POST") {
+    const b = await readBody(req);
+    const files = b.base_tree ? filesOfTree(b.base_tree) : {};
+    for (const e of b.tree ?? []) files[e.path] = e.content;
+    return send(res, 201, { sha: makeTree(files) });
+  }
+  if (rest === "/git/commits" && method === "POST") {
+    const b = await readBody(req);
+    const sha = sha1("commit" + b.tree + b.message + Date.now());
+    ghState.commits.set(sha, { tree: b.tree, parents: b.parents ?? [], message: b.message });
+    console.log(`[github] commit ${sha.slice(0, 7)}: ${String(b.message).split("\n")[0]}`);
+    return send(res, 201, { sha });
+  }
+  if (rest === "/git/refs" && method === "POST") {
+    const b = await readBody(req);
+    const ref = String(b.ref).replace(/^refs\//, "");
+    if (ghState.refs.has(ref)) return send(res, 422, { message: "Reference already exists" });
+    ghState.refs.set(ref, b.sha);
+    console.log(`[github] created ${ref} -> ${b.sha.slice(0, 7)} (${Object.keys(filesOfTree(ghState.commits.get(b.sha).tree)).filter((f) => f.startsWith("openspec/changes")).join(", ")})`);
+    return send(res, 201, { ref: `refs/${ref}`, object: { sha: b.sha } });
+  }
+  m = rest.match(/^\/contents\/(.+)$/);
+  if (m) {
+    const ref = url.searchParams.get("ref") ?? ghState.refs.get("heads/main");
+    const commit = ghState.commits.get(ref) ?? ghState.commits.get(ghState.refs.get(`heads/${ref}`));
+    const files = commit ? filesOfTree(commit.tree) : {};
+    if (files[m[1]] === undefined) return send(res, 404, { message: "Not Found" });
+    return send(res, 200, { type: "file", path: m[1], content: Buffer.from(files[m[1]]).toString("base64"), encoding: "base64" });
+  }
+  send(res, 404, { message: `Mock: no route ${method} ${rest}` });
+});
+
+/* ------------------------------------------------------------------ */
+/* LLM – OpenAI-compatible chat completions with a scripted agent       */
+/* ------------------------------------------------------------------ */
+
+function textOf(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map((c) => c.text ?? "").join("");
+  return "";
+}
+
+function scriptedStep(messages) {
+  // Find the last real user prompt and count tool results after it.
+  let lastUser = -1;
+  for (let i = messages.length - 1; i >= 0; i--) if (messages[i].role === "user") { lastUser = i; break; }
+  const prompt = textOf(messages[lastUser]?.content);
+  const step = messages.slice(lastUser + 1).filter((m) => m.role === "tool").length;
+  const changeId = prompt.match(/OpenSpec change `([^`]+)`/)?.[1] ?? "change";
+  const tool = (name, args) => ({ tool: { name, args } });
+
+  if (/still fails/.test(prompt)) return { text: "Fixed the validation issues." };
+
+  if (/Revise the existing OpenSpec change/.test(prompt)) {
+    const request = prompt.match(/<change_request>\n([\s\S]*?)\n<\/change_request>/)?.[1] ?? "";
+    const spec = prompt.match(/=== (specs\/[^\n]+) ===\n([\s\S]*?)(?=\n\n=== |\n<\/current_artifacts>)/);
+    const tasks = prompt.match(/=== tasks\.md ===\n([\s\S]*?)(?=\n\n=== |\n<\/current_artifacts>)/);
+    if (step === 0 && spec)
+      return tool("write_spec", {
+        path: spec[1],
+        content:
+          spec[2].trimEnd() +
+          `\n\n### Requirement: Change request\nThe system SHALL implement the following change request: ${request.replace(/\n/g, " ")}\n\n#### Scenario: Change request applied\n- **WHEN** the change is implemented\n- **THEN** the behavior matches the change request\n`,
+      });
+    if (step === 1 && tasks) return tool("write_spec", { path: "tasks.md", content: tasks[1].trimEnd() + `\n\n## 9. Change request\n\n- [ ] 9.1 Implement: ${request.replace(/\n/g, " ").slice(0, 120)} and verify with a vitest test\n` });
+    if (step <= 2) return tool("validate_specs", {});
+    return { text: `Updated ${spec?.[1] ?? "the spec"} and tasks.md according to the change request.` };
+  }
+
+  switch (step) {
+    case 0:
+      return { text: "I'll start by exploring the repository structure.", tool: { name: "list_repository_files", args: { depth: 3 } } };
+    case 1:
+      return tool("search_repository", { query: "requireAdmin" });
+    case 2:
+      return tool("read_specs", { scope: "repository" });
+    case 3:
+      return tool("read_repository_file", { path: "src/server/middleware/auth.ts" });
+    case 4:
+      return tool("write_spec", {
+        path: "proposal.md",
+        content: `# Proposal\n\n## Why\n\nIntegrations currently authenticate with real user credentials, which is a security risk (see ticket).\n\n## What Changes\n\n- Admins can create, list and revoke API keys\n- API requests can authenticate with an API key (\`Authorization: Bearer <key>\`)\n- Keys are stored hashed and shown only once\n\n## Capabilities\n\n### New Capabilities\n- \`api-key-management\`: lifecycle of integration API keys (create, list, revoke) and key-based authentication\n\n### Modified Capabilities\n- None\n\n## Impact\n\n- \`src/server/middleware/auth.ts\` (new key authentication middleware)\n- new routes under \`src/server/routes/\`\n- new table via \`src/server/db/migrations/\`\n`,
+      });
+    case 5:
+      return tool("write_spec", {
+        path: "specs/api-key-management/spec.md",
+        content: `# Spec Delta\n\n## Purpose\n\nLets admins issue and revoke API keys so that partner integrations can call the API without user credentials.\n\n## ADDED Requirements\n\n### Requirement: Create API key\nThe system SHALL allow admins to create an API key with a name and SHALL display the plain key exactly once.\n\n#### Scenario: Admin creates a key\n- **WHEN** an admin creates a key named "ERP"\n- **THEN** the response contains the plain key once and the key is listed by name afterwards\n\n### Requirement: Revoke API key\nThe system SHALL allow admins to revoke a key; requests using a revoked key MUST be rejected with 401.\n\n#### Scenario: Revoked key is rejected\n- **WHEN** a request uses a revoked key\n- **THEN** the system responds with 401\n\n### Requirement: Hashed storage\nThe system MUST store only a hash of each API key.\n\n#### Scenario: Database contains no plain keys\n- **WHEN** a key is created\n- **THEN** only its hash and a short prefix are persisted\n`,
+      });
+    case 6:
+      return tool("write_spec", {
+        path: "design.md",
+        content: `# Design\n\n## Context\n\nAuthentication is session based (\`src/server/middleware/auth.ts\`, \`requireUser\`/\`requireAdmin\`). See proposal.md for motivation.\n\n## Goals / Non-Goals\n\n**Goals:** key lifecycle for admins, key authentication middleware.\n\n**Non-Goals:** per-key scopes, key rotation UI.\n\n## Decisions\n\n- Keys are random 32-byte values, stored as SHA-256 hash plus 8-char prefix (alternative: bcrypt – unnecessary for high-entropy keys).\n- New middleware \`requireApiKeyOrUser\` in \`src/server/middleware/auth.ts\`.\n\n## Risks / Trade-offs\n\n- [Leaked key] → revocation takes effect immediately.\n\n## Assumptions\n\n- **Assumption:** Only users with role \`admin\` manage keys.\n\n## Open Questions\n\n- ❓ Should keys expire automatically? – Impact: additional requirement and expiry check.\n`,
+      });
+    case 7:
+      return tool("write_spec", {
+        path: "tasks.md",
+        content: `# Tasks\n\n## 1. Data model\n\n- [ ] 1.1 Add migration \`src/server/db/migrations/002_api_keys.sql\` (id, name, prefix, hash, created_at, revoked_at) and verify it applies on a fresh database\n- [ ] 1.2 Add repository \`src/server/db/apiKeys.ts\` with create/list/revoke and verify with \`apiKeys.test.ts\`\n\n## 2. API\n\n- [ ] 2.1 Add admin routes \`POST/GET/DELETE /api/admin/api-keys\` guarded by \`requireAdmin\` and verify with route tests\n- [ ] 2.2 Add \`requireApiKeyOrUser\` middleware and verify revoked keys return 401 in \`auth.test.ts\`\n`,
+      });
+    case 8:
+      return tool("validate_specs", {});
+    default:
+      return {
+        text: `Created OpenSpec change \`${changeId}\`:\n- proposal.md, specs/api-key-management/spec.md, design.md, tasks.md\n\n**Assumption:** only admins manage keys.\n**Open question:** should keys expire?`,
+      };
+  }
+}
+
+function chunk(delta, finish = null) {
+  return `data: ${JSON.stringify({ id: "mock", object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: "mock-spec-agent", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+}
+
+const llm = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://localhost:${LLM_PORT}`);
+  if (url.pathname.endsWith("/models")) return send(res, 200, { data: [{ id: "mock-spec-agent", object: "model" }] });
+  if (!url.pathname.endsWith("/chat/completions")) return send(res, 404, { error: { message: "not found" } });
+  const body = await readBody(req);
+  const step = scriptedStep(body.messages ?? []);
+  if (!body.stream) {
+    return send(res, 200, {
+      id: "mock",
+      object: "chat.completion",
+      choices: [{ index: 0, message: { role: "assistant", content: step.text ?? "OK" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+    });
+  }
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+  res.write(chunk({ role: "assistant", content: "" }));
+  if (step.text) {
+    for (const part of step.text.match(/.{1,24}/gs) ?? []) {
+      res.write(chunk({ content: part }));
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  }
+  if (step.tool) {
+    const args = JSON.stringify(step.tool.args);
+    res.write(chunk({ tool_calls: [{ index: 0, id: `call_${crypto.randomUUID().slice(0, 8)}`, type: "function", function: { name: step.tool.name, arguments: "" } }] }));
+    for (const part of args.match(/.{1,200}/gs) ?? [""]) res.write(chunk({ tool_calls: [{ index: 0, function: { arguments: part } }] }));
+    res.write(chunk({}, "tool_calls"));
+  } else {
+    res.write(chunk({}, "stop"));
+  }
+  res.write(`data: ${JSON.stringify({ id: "mock", object: "chat.completion.chunk", choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 } })}\n\n`);
+  res.write("data: [DONE]\n\n");
+  res.end();
+});
+
+jira.listen(JIRA_PORT, () => console.log(`[mock] Jira   http://localhost:${JIRA_PORT}`));
+github.listen(GH_PORT, () => console.log(`[mock] GitHub http://localhost:${GH_PORT}  (repo ${OWNER}/${REPO}, base branch main)`));
+llm.listen(LLM_PORT, () => console.log(`[mock] LLM    http://localhost:${LLM_PORT}/v1  (model mock-spec-agent)`));

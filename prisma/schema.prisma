@@ -1,0 +1,103 @@
+// SpecHub PoC data model.
+// Jira tickets are NOT persisted – they are always loaded live from Jira.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+/// Singleton row (id = 1). Secrets are stored AES-256-GCM encrypted.
+model Settings {
+  id Int @id @default(1)
+
+  jiraBaseUrl          String?
+  jiraAuthType         String  @default("cloud") // "cloud" (email + API token, Basic) | "datacenter" (PAT, Bearer)
+  jiraEmail            String?
+  jiraTokenEnc         String?
+  jiraBoardId          Int?
+  jiraBoardName        String?
+  jiraAcceptanceField  String? // optional custom field id, e.g. customfield_10035
+
+  githubApiUrl         String? // optional, for GitHub Enterprise Server
+  githubTokenEnc       String?
+  githubRepository     String? // "owner/repo"
+  githubBaseBranch     String  @default("main")
+
+  llmProvider          String? // pi-ai provider id, e.g. "anthropic"
+  llmModel             String? // model id, e.g. "claude-sonnet-4-5"
+  llmApiKeyEnc         String?
+  llmBaseUrl           String? // optional override (proxies / OpenAI-compatible)
+  llmThinkingLevel     String  @default("medium")
+  llmAwsRegion         String? // Amazon Bedrock region, e.g. eu-central-1
+  llmAwsProfile        String? // Amazon Bedrock: named AWS profile (~/.aws/config); empty = default credential chain
+
+  updatedAt DateTime @updatedAt
+}
+
+/// One OpenSpec change per Jira ticket and repository.
+model SpecChange {
+  id                 String  @id @default(cuid())
+  jiraIssueId        String
+  issueKey           String
+  changeId           String // OpenSpec change folder name, e.g. dev-142-api-key-management
+  status             String  @default("GENERATING") // GENERATING | DRAFT | PUBLISHED | ERROR
+  repository         String // owner/repo
+  baseBranch         String
+  baseCommitSha      String?
+  branch             String?
+  branchUrl          String?
+  publishedCommitSha String?
+  publishedAt        DateTime?
+
+  error              String?
+  validationJson     String? // last OpenSpec CLI validation result
+  valid              Boolean?
+  lastRunId          String? // run that can be undone (single-level undo)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  artifacts SpecArtifact[]
+  runs      AgentRun[]
+
+  @@unique([repository, issueKey])
+}
+
+model SpecArtifact {
+  id              String   @id @default(cuid())
+  specChangeId    String
+  filePath        String // relative to openspec/changes/<changeId>/
+  content         String
+  previousContent String? // content before the last agent run (null = did not exist)
+  lastRunId       String? // run that last touched this artifact
+  deleted         Boolean  @default(false)
+  updatedAt       DateTime @updatedAt
+
+  specChange SpecChange @relation(fields: [specChangeId], references: [id], onDelete: Cascade)
+
+  @@unique([specChangeId, filePath])
+}
+
+/// Log of agent executions (generate / refine). Not a chat history –
+/// every run gets the ticket + current specs + the new instruction.
+model AgentRun {
+  id           String    @id @default(cuid())
+  specChangeId String
+  kind         String // GENERATE | REFINE
+  instruction  String?
+  status       String    @default("RUNNING") // RUNNING | SUCCEEDED | FAILED | CANCELLED | UNDONE
+  summary      String?
+  changesJson  String? // [{ path, action: "added" | "modified" | "deleted" }]
+  error        String?
+  model        String?
+  startedAt    DateTime  @default(now())
+  finishedAt   DateTime?
+
+  specChange SpecChange @relation(fields: [specChangeId], references: [id], onDelete: Cascade)
+
+  @@index([specChangeId, startedAt])
+}
