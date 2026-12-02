@@ -9,7 +9,7 @@ export const GET = json(async (_req: Request, ctx: Ctx) => getProject((await ctx
 
 export const PUT = json(async (req: Request, ctx: Ctx) => updateProject((await ctx.params).projectId, await readJson<ProjectInput>(req)));
 
-/** Deletes the project and its local spec drafts. GitHub branches are never touched. */
+/** Deletes the project and its local spec drafts. Remote branches are never touched. */
 export const DELETE = json(async (_req: Request, ctx: Ctx) => {
   await deleteProject((await ctx.params).projectId);
   return { ok: true };

@@ -19,6 +19,12 @@ export interface GithubConfig {
   token: string;
 }
 
+export interface GitlabConfig {
+  /** Instance URL, e.g. https://gitlab.com (the /api/v4 suffix is optional). */
+  baseUrl: string;
+  token: string;
+}
+
 export interface LlmConfig {
   provider: string;
   model: string;
@@ -38,6 +44,8 @@ export interface PublicSettings {
   jiraAcceptanceField: string;
   githubApiUrl: string;
   hasGithubToken: boolean;
+  gitlabBaseUrl: string;
+  hasGitlabToken: boolean;
   llmProvider: string;
   llmModel: string;
   hasLlmApiKey: boolean;
@@ -58,6 +66,8 @@ export interface SettingsInput {
   jiraAcceptanceField?: string | null;
   githubApiUrl?: string | null;
   githubToken?: string | null;
+  gitlabBaseUrl?: string | null;
+  gitlabToken?: string | null;
   llmProvider?: string | null;
   llmModel?: string | null;
   llmApiKey?: string | null;
@@ -95,6 +105,8 @@ export async function updateSettings(input: SettingsInput): Promise<PublicSettin
     jiraAcceptanceField: trimOrNull(input.jiraAcceptanceField ?? undefined),
     githubApiUrl: trimOrNull(input.githubApiUrl ?? undefined)?.replace(/\/+$/, ""),
     githubTokenEnc: secretUpdate(input.githubToken),
+    gitlabBaseUrl: trimOrNull(input.gitlabBaseUrl ?? undefined)?.replace(/\/+$/, "").replace(/\/api\/v4$/, ""),
+    gitlabTokenEnc: secretUpdate(input.gitlabToken),
     llmProvider: trimOrNull(input.llmProvider ?? undefined),
     llmModel: trimOrNull(input.llmModel ?? undefined),
     llmApiKeyEnc: secretUpdate(input.llmApiKey),
@@ -106,6 +118,7 @@ export async function updateSettings(input: SettingsInput): Promise<PublicSettin
   // The trimOrNull helpers map "" to null; explicit null clears as well.
   if (input.jiraAcceptanceField === null) data.jiraAcceptanceField = null;
   if (input.githubApiUrl === null) data.githubApiUrl = null;
+  if (input.gitlabBaseUrl === null) data.gitlabBaseUrl = null;
   if (input.llmProvider === null) data.llmProvider = null;
   if (input.llmModel === null) data.llmModel = null;
   if (input.llmBaseUrl === null) data.llmBaseUrl = null;
@@ -126,6 +139,8 @@ export async function getPublicSettings(): Promise<PublicSettings> {
     jiraAcceptanceField: s.jiraAcceptanceField ?? "",
     githubApiUrl: s.githubApiUrl ?? "",
     hasGithubToken: !!s.githubTokenEnc || !!process.env.SPECHUB_GITHUB_TOKEN,
+    gitlabBaseUrl: s.gitlabBaseUrl ?? "",
+    hasGitlabToken: !!s.gitlabTokenEnc || !!process.env.SPECHUB_GITLAB_TOKEN,
     llmProvider: s.llmProvider ?? "",
     llmModel: s.llmModel ?? "",
     hasLlmApiKey: !!s.llmApiKeyEnc,
@@ -177,6 +192,14 @@ export async function getGithubConfig(overrides?: Partial<GithubConfig>): Promis
     apiUrl: overrides?.apiUrl || s.githubApiUrl || "https://api.github.com",
     token,
   };
+}
+
+export async function getGitlabConfig(overrides?: Partial<GitlabConfig>): Promise<GitlabConfig> {
+  const s = await getSettingsRow();
+  const token = overrides?.token || decrypt(s.gitlabTokenEnc) || process.env.SPECHUB_GITLAB_TOKEN;
+  const baseUrl = overrides?.baseUrl || s.gitlabBaseUrl || process.env.SPECHUB_GITLAB_URL || "https://gitlab.com";
+  if (!token) throw new ConfigError("GitLab token is not configured.");
+  return { baseUrl: baseUrl.replace(/\/+$/, ""), token };
 }
 
 export async function getLlmConfig(): Promise<LlmConfig> {

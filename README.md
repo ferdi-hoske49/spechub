@@ -1,6 +1,6 @@
 # SpecHub – PoC v0.1
 
-**Jira-Ticket → repository-aware OpenSpec Change → GitHub Feature Branch → Coding Agent.**
+**Jira-Ticket → repository-aware OpenSpec Change → GitHub/GitLab Feature Branch → Coding Agent.**
 
 SpecHub lädt Tickets eines Jira-Boards, lässt einen [Pi](https://github.com/badlogic/pi-mono)-Agenten Ticket und Codebase analysieren und daraus einen [OpenSpec](https://github.com/Fission-AI/OpenSpec)-Change (`proposal.md`, Spec-Deltas, `design.md`, `tasks.md`) erzeugen. Die Specs werden mit der OpenSpec CLI validiert, können per natürlicher Sprache überarbeitet werden und landen per Klick als einzelner Commit in einem Feature Branch – bereit für Claude Code, Codex oder Copilot.
 
@@ -16,15 +16,15 @@ cp .env.example .env        # optional: LLM-/AWS-Defaults setzen
 npm run dev                 # wendet Migrationen an und startet http://localhost:3000
 ```
 
-Dann unter **Settings** die Verbindungen zu Jira, GitHub und LLM konfigurieren (jeweils mit „Test connection“) und unter **Projects** ein Projekt anlegen: **ein Jira-Board + ein oder mehrere GitHub-Repositories** (je mit Base Branch). Im Workspace wird das Projekt oben in der Ticket-Liste gewechselt.
+Dann unter **Settings** die Verbindungen zu Jira, GitHub und/oder GitLab sowie dem LLM konfigurieren (jeweils mit „Test connection“) und unter **Projects** ein Projekt anlegen: **ein Jira-Board + ein oder mehrere Repositories** (GitHub oder GitLab, mischbar, je mit Base Branch). Im Workspace wird das Projekt oben in der Ticket-Liste gewechselt.
 
 ### Demo ohne Zugangsdaten (Mock-Services)
 
 ```bash
-npm run mock    # Jira :4010, GitHub :4011, scripted LLM :4012
+npm run mock    # Jira :4010, GitHub :4011, scripted LLM :4012, GitLab :4013
 ```
 
-Settings: Jira `http://localhost:4010` (beliebige E-Mail/Token), GitHub API URL `http://localhost:4011` (beliebiger Token), LLM-Provider `openai-compatible`, Base URL `http://localhost:4012/v1`, Model `mock-spec-agent`. Projekt: Board `DEV Scrum Board`, Repositories `acme/shop` (Backend) und optional `acme/shop-web` (Frontend). DEV-142 und DEV-150 sind dem aktuellen Benutzer zugewiesen („Only mine“). Der Mock-GitHub hält Branches nur im Speicher. Jira/GitHub-Mocks lassen sich auch mit echtem LLM (z. B. Bedrock) kombinieren.
+Settings: Jira `http://localhost:4010` (beliebige E-Mail/Token), GitHub API URL `http://localhost:4011` (beliebiger Token), LLM-Provider `openai-compatible`, Base URL `http://localhost:4012/v1`, Model `mock-spec-agent`. GitLab URL `http://localhost:4013` (beliebiger Token). Projekt: Board `DEV Scrum Board`, Repositories GitHub `acme/shop` (Backend), optional GitHub `acme/shop-web` (Frontend) und/oder GitLab `acme/platform/shop-api` (enthält bereits einen importierbaren Change für DEV-150). DEV-142 und DEV-150 sind dem aktuellen Benutzer zugewiesen („Only mine“). Der Mock-GitHub hält Branches nur im Speicher. Jira/GitHub-Mocks lassen sich auch mit echtem LLM (z. B. Bedrock) kombinieren.
 
 ## Konfiguration
 
@@ -66,7 +66,7 @@ Der Port ist bewusst nur an `127.0.0.1` gebunden. `~/.aws` wird für Bedrock-Pro
 | --- | --- |
 | **Board** | Tickets werden live geladen und nach Sprints gruppiert (aktiv, zukünftig, Backlog, letzte 5 abgeschlossene). |
 | **Only mine** | Pro Projekt (Default: an), im Workspace umschaltbar: nur Tickets mit `assignee = currentUser()` – also dem Account der Jira-Verbindung. Leere zukünftige/abgeschlossene Sprints werden dann ausgeblendet. |
-| **Repositories** | 1..n, sortiert. Pro Ticket wird ein **Ziel-Repository** gewählt (Default: das erste) – dort entstehen `openspec/changes/<id>/` und der Feature Branch. Alle weiteren Repositories des Projekts liest der Agent als read-only Kontext (z. B. Frontend + Backend). |
+| **Repositories** | 1..n, sortiert, je **GitHub** (`owner/repo`) oder **GitLab** (`group/subgroup/project`, gitlab.com oder self-managed). Pro Ticket wird ein **Ziel-Repository** gewählt (Default: das erste) – dort entstehen `openspec/changes/<id>/` und der Feature Branch. Alle weiteren Repositories des Projekts liest der Agent als read-only Kontext (z. B. Frontend + Backend). |
 
 Pro Projekt und Ticket gibt es genau einen Spec-Change. Mehrere Projekte können dasselbe Repository nutzen; existierende Branches werden auch dann nie überschrieben.
 
@@ -96,9 +96,20 @@ Die OpenSpec-Artefakt-Instruktionen werden zur Laufzeit per `openspec instructio
 
 **Refinement** ist kein Chat: Jeder Lauf erhält Ticket, aktuelle Specs, Repo-Kontext und die neue Anweisung. **Undo** setzt alle Dateien eines Laufs auf den vorherigen Stand zurück (einstufig).
 
+### GitHub & GitLab
+
+Alle Git-Operationen laufen über eine kleine Provider-Abstraktion (`src/lib/scm/`): GitHub via Octokit, GitLab via REST API v4. Snapshot, Erkennung bestehender Specs/Branches und die Publish-Regeln sind provider-unabhängig.
+
+| | GitHub | GitLab |
+| --- | --- | --- |
+| Token | Fine-grained PAT (Resource owner = Org, Contents R/W) oder classic PAT `repo` | Personal/Group/Project Access Token mit Scope `api`, mind. Rolle Developer |
+| Snapshot | Tarball-API | `repository/archive.tar.gz` |
+| Publish | Tree + Commit, dann Ref anlegen (atomar) | Branch am Base-Commit anlegen (atomar, schlägt fehl wenn vorhanden), dann **ein** Commit über die Commits-API (create/update je Datei); bei Fehler wird der leere Branch wieder gelöscht |
+| Branch-Link | `…/tree/<branch>` | `…/-/tree/<branch>` |
+
 ### Publishing
 
-Deterministischer Backend-Code (Octokit): validieren → Branch `feature/<KEY>-<slug>` vom Base Branch → ein Commit `docs(spec): add OpenSpec for <KEY>` mit `openspec/changes/<change-id>/**` (plus `openspec/config.yaml`, falls im Repo nicht vorhanden). Existierende Branches werden erkannt und nie überschrieben.
+Deterministischer Backend-Code: validieren → Branch `feature/<KEY>-<slug>` vom Base Branch → ein Commit `docs(spec): add OpenSpec for <KEY>` mit `openspec/changes/<change-id>/**` (plus `openspec/config.yaml`, falls im Repo nicht vorhanden). Existierende Branches werden erkannt und nie überschrieben.
 
 ## Projektstruktur
 
@@ -108,7 +119,7 @@ src/
 ├── components/           # ticket-sidebar, ticket-details, spec-viewer, spec-refinement, agent-activity, projects, settings
 └── lib/
     ├── jira/             # REST-Client, Wiki→Markdown
-    ├── github/           # Octokit: Snapshot, Erkennung, Publish
+    ├── scm/              # GitHub (Octokit) & GitLab (REST v4) Provider, Snapshot, Erkennung, Publish
     ├── agent/            # runtime.ts, tools/, prompts/, model.ts, events.ts (SSE-Registry)
     ├── openspec/         # CLI-Wrapper: Sandbox, Validierung, Instruktionen
     ├── specs/            # Lifecycle-Service, Artefakte + Undo

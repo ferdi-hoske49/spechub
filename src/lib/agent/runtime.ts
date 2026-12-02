@@ -6,7 +6,7 @@ import type { AssistantMessage, ToolResultMessage } from "@mariozechner/pi-ai";
 import { db } from "@/lib/db";
 import { errorMessage } from "@/lib/errors";
 import { JiraClient, ticketToPromptText } from "@/lib/jira/client";
-import { ensureRepoSnapshot, getBranchHead, githubFromSettings, parseRepo } from "@/lib/github/client";
+import { ensureRepoSnapshot, isScmKind, requireBranchHead, scmFor, SCM_LABEL } from "@/lib/scm";
 import { RepoWorkspace } from "@/lib/repo/workspace";
 import { getArtifactInstructions, materializeSandbox, validateInSandbox, type ValidationResult } from "@/lib/openspec/cli";
 import { getLlmConfig } from "@/lib/settings";
@@ -61,26 +61,26 @@ export async function executeRun(p: RunParams): Promise<void> {
     const jira = await JiraClient.fromSettings();
     const ticket = await jira.getIssue(change.issueKey);
 
-    status(`Preparing repository snapshot of ${change.repository}@${change.baseBranch}`);
-    const { octokit } = await githubFromSettings();
-    const repoRef = parseRepo(change.repository);
+    const provider = isScmKind(change.repoProvider) ? change.repoProvider : "github";
+    status(`Preparing ${SCM_LABEL[provider]} snapshot of ${change.repository}@${change.baseBranch}`);
+    const scm = await scmFor(provider);
     let sha = change.baseCommitSha;
     if (p.kind === "GENERATE" || !sha) {
-      sha = await getBranchHead(octokit, repoRef, change.baseBranch);
+      sha = await requireBranchHead(scm, change.repository, change.baseBranch);
       await db.specChange.update({ where: { id: change.id }, data: { baseCommitSha: sha } });
     }
-    const repoDir = await ensureRepoSnapshot(octokit, repoRef, sha);
+    const repoDir = await ensureRepoSnapshot(scm, change.repository, sha);
     const repos: ToolRepo[] = [{ name: change.repository, workspace: new RepoWorkspace(repoDir), target: true }];
     const repoContexts: PromptRepoContext[] = [];
 
     // Further repositories of the project are read-only context (e.g. frontend + backend).
     const project = await getProject(change.projectId);
-    for (const r of project.repositories.filter((x) => x.fullName.toLowerCase() !== change.repository.toLowerCase())) {
+    for (const r of project.repositories.filter((x) => !(x.provider === provider && x.fullName.toLowerCase() === change.repository.toLowerCase()))) {
       try {
-        status(`Preparing context repository ${r.fullName}@${r.baseBranch}`);
-        const ref = parseRepo(r.fullName);
-        const head = await getBranchHead(octokit, ref, r.baseBranch);
-        const ws = new RepoWorkspace(await ensureRepoSnapshot(octokit, ref, head));
+        status(`Preparing context repository ${r.fullName}@${r.baseBranch} (${SCM_LABEL[r.provider]})`);
+        const ctxScm = await scmFor(r.provider);
+        const head = await requireBranchHead(ctxScm, r.fullName, r.baseBranch);
+        const ws = new RepoWorkspace(await ensureRepoSnapshot(ctxScm, r.fullName, head));
         repos.push({ name: r.fullName, workspace: ws, target: false });
         repoContexts.push(await collectRepoContext(ws, r.fullName, r.baseBranch, head, false));
       } catch (err) {

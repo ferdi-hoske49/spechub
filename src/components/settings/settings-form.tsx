@@ -3,7 +3,7 @@
 import { useState } from "react";
 import useSWR from "swr";
 import { toast } from "sonner";
-import { CheckCircle2, Loader2, Plug, Save, XCircle, Bot, GitBranch, SquareKanban, ShieldAlert } from "lucide-react";
+import { CheckCircle2, Loader2, Plug, Save, XCircle, Bot, GitBranch, GitMerge, SquareKanban, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -23,6 +23,8 @@ interface Form {
   jiraAcceptanceField: string;
   githubApiUrl: string;
   githubToken: string;
+  gitlabBaseUrl: string;
+  gitlabToken: string;
   llmProvider: string;
   llmModel: string;
   llmApiKey: string;
@@ -44,6 +46,8 @@ function toForm(s: PublicSettings): Form {
     jiraAcceptanceField: s.jiraAcceptanceField,
     githubApiUrl: s.githubApiUrl,
     githubToken: "",
+    gitlabBaseUrl: s.gitlabBaseUrl,
+    gitlabToken: "",
     llmProvider: s.llmProvider,
     llmModel: s.llmModel,
     llmApiKey: "",
@@ -60,6 +64,7 @@ export function SettingsForm() {
   const [saving, setSaving] = useState(false);
   const [jiraTest, setJiraTest] = useState<TestState>({ state: "idle" });
   const [ghTest, setGhTest] = useState<TestState>({ state: "idle" });
+  const [glTest, setGlTest] = useState<TestState>({ state: "idle" });
   const [llmTest, setLlmTest] = useState<TestState>({ state: "idle" });
 
   // Initialise the form once the settings are loaded (state adjustment during render).
@@ -80,10 +85,8 @@ export function SettingsForm() {
     jiraEmail: form?.jiraEmail,
     jiraToken: form?.jiraToken,
   });
-  const ghBody = () => ({
-    githubApiUrl: form?.githubApiUrl,
-    githubToken: form?.githubToken,
-  });
+  const ghBody = () => ({ provider: "github", url: form?.githubApiUrl, token: form?.githubToken });
+  const glBody = () => ({ provider: "gitlab", url: form?.gitlabBaseUrl, token: form?.gitlabToken });
 
   const save = async (silent = false) => {
     if (!form) return false;
@@ -91,7 +94,7 @@ export function SettingsForm() {
     try {
       const payload: Record<string, unknown> = { ...form };
       // Blank secret fields mean "keep the stored value".
-      for (const k of ["jiraToken", "githubToken", "llmApiKey"] as const) if (!form[k]) delete payload[k];
+      for (const k of ["jiraToken", "githubToken", "gitlabToken", "llmApiKey"] as const) if (!form[k]) delete payload[k];
       const updated = await api<PublicSettings>("/api/settings", { method: "PUT", json: payload });
       await settingsQ.mutate(updated, { revalidate: false });
       setForm(toForm(updated));
@@ -118,10 +121,20 @@ export function SettingsForm() {
   const testGithub = async () => {
     setGhTest({ state: "running" });
     try {
-      const r = await api<{ login: string }>("/api/settings/test-github", { method: "POST", json: ghBody() });
+      const r = await api<{ login: string }>("/api/settings/test-scm", { method: "POST", json: ghBody() });
       setGhTest({ state: "ok", message: `Authenticated as ${r.login}` });
     } catch (err) {
       setGhTest({ state: "error", message: (err as Error).message });
+    }
+  };
+
+  const testGitlab = async () => {
+    setGlTest({ state: "running" });
+    try {
+      const r = await api<{ login: string }>("/api/settings/test-scm", { method: "POST", json: glBody() });
+      setGlTest({ state: "ok", message: `Authenticated as ${r.login}` });
+    } catch (err) {
+      setGlTest({ state: "error", message: (err as Error).message });
     }
   };
 
@@ -219,6 +232,32 @@ export function SettingsForm() {
           </Field>
         </div>
         <TestRow label="Test connection" state={ghTest} onTest={testGithub} />
+      </Section>
+
+      {/* GitLab */}
+      <Section icon={GitMerge} title="GitLab" description="Optional – for projects whose repositories live on GitLab (gitlab.com or self-managed). Repositories are configured per project.">
+        <div className="grid gap-4 md:grid-cols-2">
+          <Field label="GitLab URL" hint="Instance URL without /api/v4, e.g. https://gitlab.com or https://gitlab.example.com">
+            <Input value={form.gitlabBaseUrl} onChange={(e) => set("gitlabBaseUrl", e.target.value)} placeholder="https://gitlab.com" />
+          </Field>
+          <Field
+            label="Access token"
+            hint={
+              s.hasGitlabToken
+                ? "A token is stored – leave blank to keep it."
+                : "Personal (or group/project) access token with scope “api” and at least Developer role on the projects."
+            }
+          >
+            <Input
+              type="password"
+              value={form.gitlabToken}
+              onChange={(e) => set("gitlabToken", e.target.value)}
+              placeholder={s.hasGitlabToken ? "•••••••• (stored)" : "glpat-…"}
+              autoComplete="new-password"
+            />
+          </Field>
+        </div>
+        <TestRow label="Test connection" state={glTest} onTest={testGitlab} />
       </Section>
 
       {/* LLM */}

@@ -119,7 +119,7 @@ export function Workspace() {
         <FolderKanban className="size-8 text-muted-foreground" />
         <div>
           <p className="font-medium">No project yet</p>
-          <p className="text-sm text-muted-foreground">Create a project with a Jira board and one or more GitHub repositories.</p>
+          <p className="text-sm text-muted-foreground">Create a project with a Jira board and one or more GitHub or GitLab repositories.</p>
         </div>
         <Button asChild>
           <Link href="/projects?id=new">Create project</Link>

@@ -1,9 +1,12 @@
 import "server-only";
 import { db } from "@/lib/db";
 import { AppError, ConfigError } from "@/lib/errors";
+import { normalizeRepoPath } from "@/lib/scm/normalize";
 import type { Project, ProjectRepository } from "@/generated/prisma/client";
+import { isScmKind, SCM_LABEL, type RepoKey, type ScmKind } from "@/lib/scm/types";
 
 export interface ProjectRepositoryView {
+  provider: ScmKind;
   fullName: string;
   baseBranch: string;
 }
@@ -27,12 +30,13 @@ export interface ProjectInput {
   jiraBoardName?: string | null;
   onlyMyTickets?: boolean;
   /** Replaces the full repository list (order = priority). */
-  repositories?: { fullName: string; baseBranch?: string }[];
+  repositories?: { provider?: ScmKind; fullName: string; baseBranch?: string }[];
 }
 
 type ProjectWithRepos = Project & { repositories: ProjectRepository[]; _count?: { changes: number } };
 
-const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const GITHUB_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const GITLAB_RE = /^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)+$/;
 
 function toView(p: ProjectWithRepos): ProjectView {
   return {
@@ -41,7 +45,9 @@ function toView(p: ProjectWithRepos): ProjectView {
     jiraBoardId: p.jiraBoardId,
     jiraBoardName: p.jiraBoardName ?? "",
     onlyMyTickets: p.onlyMyTickets,
-    repositories: [...p.repositories].sort((a, b) => a.position - b.position).map((r) => ({ fullName: r.fullName, baseBranch: r.baseBranch })),
+    repositories: [...p.repositories]
+      .sort((a, b) => a.position - b.position)
+      .map((r) => ({ provider: (isScmKind(r.provider) ? r.provider : "github") as ScmKind, fullName: r.fullName, baseBranch: r.baseBranch })),
     changeCount: p._count?.changes ?? 0,
     createdAt: p.createdAt.toISOString(),
     updatedAt: p.updatedAt.toISOString(),
@@ -63,15 +69,24 @@ export async function getProject(id: string): Promise<ProjectView> {
 
 function normalizeRepositories(input: NonNullable<ProjectInput["repositories"]>) {
   const seen = new Set<string>();
-  const out: { fullName: string; baseBranch: string }[] = [];
+  const out: { provider: ScmKind; fullName: string; baseBranch: string }[] = [];
   for (const r of input) {
-    const fullName = (r.fullName ?? "").trim().replace(/^https?:\/\/[^/]+\//, "").replace(/\.git$/, "").replace(/\/+$/, "");
+    const provider: ScmKind = r.provider === undefined ? "github" : isScmKind(r.provider) ? r.provider : (() => {
+      throw new AppError(`Unknown repository provider "${r.provider}".`);
+    })();
+    const fullName = normalizeRepoPath(r.fullName ?? "");
     if (!fullName) continue;
-    if (!REPO_RE.test(fullName)) throw new AppError(`Invalid repository "${r.fullName}" – expected owner/repo.`);
-    const key = fullName.toLowerCase();
-    if (seen.has(key)) throw new AppError(`Repository ${fullName} is listed twice.`);
+    if (!(provider === "gitlab" ? GITLAB_RE : GITHUB_RE).test(fullName)) {
+      throw new AppError(
+        provider === "gitlab"
+          ? `Invalid GitLab project "${r.fullName}" – expected group/(subgroup/)project.`
+          : `Invalid GitHub repository "${r.fullName}" – expected owner/repo.`,
+      );
+    }
+    const key = `${provider}:${fullName.toLowerCase()}`;
+    if (seen.has(key)) throw new AppError(`${SCM_LABEL[provider]} repository ${fullName} is listed twice.`);
     seen.add(key);
-    out.push({ fullName, baseBranch: (r.baseBranch ?? "").trim() || "main" });
+    out.push({ provider, fullName, baseBranch: (r.baseBranch ?? "").trim() || "main" });
   }
   return out;
 }
@@ -124,10 +139,11 @@ export async function deleteProject(id: string) {
 }
 
 /** Resolves the target repository of a project (default: the first one). */
-export function pickRepository(p: ProjectView, fullName?: string | null): ProjectRepositoryView {
-  if (!p.repositories.length) throw new ConfigError(`Project “${p.name}” has no GitHub repository. Add one under Projects.`);
-  if (!fullName) return p.repositories[0];
-  const r = p.repositories.find((x) => x.fullName.toLowerCase() === fullName.toLowerCase());
-  if (!r) throw new AppError(`Repository ${fullName} is not part of project “${p.name}”.`, 400);
+export function pickRepository(p: ProjectView, key?: Partial<RepoKey> | null): ProjectRepositoryView {
+  if (!p.repositories.length) throw new ConfigError(`Project “${p.name}” has no repository. Add one under Projects.`);
+  if (!key?.fullName) return p.repositories[0];
+  const name = key.fullName.toLowerCase();
+  const r = p.repositories.find((x) => x.fullName.toLowerCase() === name && (!key.provider || x.provider === key.provider));
+  if (!r) throw new AppError(`Repository ${key.fullName} is not part of project “${p.name}”.`, 400);
   return r;
 }

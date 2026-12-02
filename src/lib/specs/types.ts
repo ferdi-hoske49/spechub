@@ -1,4 +1,5 @@
 // Shared (client + server) view types for spec changes.
+import type { ScmKind } from "@/lib/scm/types";
 
 export type SpecStatus = "GENERATING" | "DRAFT" | "PUBLISHED" | "ERROR";
 
@@ -47,6 +48,7 @@ export interface SpecChangeView {
   jiraIssueId: string;
   changeId: string;
   status: SpecStatus;
+  repoProvider: ScmKind;
   repository: string;
   baseBranch: string;
   baseCommitSha: string | null;
@@ -71,6 +73,7 @@ export interface ChangeSummary {
   issueKey: string;
   status: SpecStatus;
   changeId: string;
+  repoProvider: ScmKind;
   repository: string;
   valid: boolean | null;
   branchUrl: string | null;

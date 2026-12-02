@@ -10,7 +10,7 @@ export const GET = json(async (_req: Request, ctx: Ctx) => {
   return { change: await getChangeView(projectId, key) };
 });
 
-/** Discards the local spec draft (never touches GitHub). */
+/** Discards the local spec draft (never touches GitHub / GitLab). */
 export const DELETE = json(async (_req: Request, ctx: Ctx) => {
   const { projectId, key } = await ctx.params;
   await discardChange(projectId, key);

@@ -2,15 +2,7 @@ import "server-only";
 import { db } from "@/lib/db";
 import { AppError } from "@/lib/errors";
 import { JiraClient } from "@/lib/jira/client";
-import {
-  detectExisting,
-  ensureRepoSnapshot,
-  githubFromSettings,
-  parseRepo,
-  publishBranch,
-  readRemoteDirectory,
-  type ExistingDetection,
-} from "@/lib/github/client";
+import { detectExisting, ensureRepoSnapshot, isScmKind, publishBranch, readRemoteDirectory, scmFor, type ExistingDetection, type RepoKey, type ScmKind } from "@/lib/scm";
 import { DEFAULT_OPENSPEC_CONFIG, defaultChangeMeta, materializeSandbox, removeSandbox, validateInSandbox, type ValidationResult } from "@/lib/openspec/cli";
 import { getLlmConfig } from "@/lib/settings";
 import { getProject, pickRepository } from "@/lib/projects";
@@ -63,6 +55,10 @@ export function deriveBranchName(issueKey: string, changeId: string): string {
 /* Queries                                                             */
 /* ------------------------------------------------------------------ */
 
+function changeProvider(change: { repoProvider: string }): ScmKind {
+  return isScmKind(change.repoProvider) ? change.repoProvider : "github";
+}
+
 /** Marks runs that were interrupted (e.g. by a server restart) as failed. */
 async function recoverStale(change: { id: string; status: string }) {
   if (change.status !== "GENERATING" || runRegistry.isActive(change.id)) return false;
@@ -101,6 +97,7 @@ export async function getChangeView(projectId: string, issueKey: string): Promis
     jiraIssueId: change.jiraIssueId,
     changeId: change.changeId,
     status: change.status as SpecChangeView["status"],
+    repoProvider: changeProvider(change),
     repository: change.repository,
     baseBranch: change.baseBranch,
     baseCommitSha: change.baseCommitSha,
@@ -148,6 +145,7 @@ export async function listChangeSummaries(projectId: string) {
       issueKey: current.issueKey,
       status: current.status,
       changeId: current.changeId,
+      repoProvider: changeProvider(current),
       repository: current.repository,
       valid: current.valid,
       branchUrl: current.branchUrl,
@@ -159,11 +157,11 @@ export async function listChangeSummaries(projectId: string) {
 /** Scans all repositories of the project for specs / branches that belong to the ticket. */
 export async function detectExistingForTicket(projectId: string, issueKey: string): Promise<ExistingDetection> {
   const project = await getProject(projectId);
-  const { octokit } = await githubFromSettings();
   const results = await Promise.all(
     project.repositories.map(async (r) => {
       try {
-        return { ...(await detectExisting(octokit, parseRepo(r.fullName), r.baseBranch, issueKey.toUpperCase())), error: null };
+        const scm = await scmFor(r.provider);
+        return { ...(await detectExisting(scm, r.fullName, r.baseBranch, issueKey.toUpperCase())), error: null };
       } catch (err) {
         return { specs: [], branches: [], error: `${r.fullName}: ${(err as Error).message}` };
       }
@@ -192,13 +190,13 @@ async function startRun(specChangeId: string, kind: "GENERATE" | "REFINE", instr
   return run.id;
 }
 
-export async function startGeneration(projectId: string, issueKey: string, repository?: string | null) {
+export async function startGeneration(projectId: string, issueKey: string, repository?: Partial<RepoKey> | null) {
   const key = issueKey.toUpperCase();
   await getLlmConfig(); // fail fast when the LLM is not configured
   const project = await getProject(projectId);
   const existing = await findChange(projectId, key);
   // Retrying a failed run keeps its target repository unless another one is chosen explicitly.
-  const target = pickRepository(project, repository ?? existing?.repository);
+  const target = pickRepository(project, repository?.fullName ? repository : existing ? { provider: changeProvider(existing), fullName: existing.repository } : null);
 
   if (existing) {
     if (runRegistry.isActive(existing.id)) throw new AppError("An agent run is already in progress for this ticket.", 409);
@@ -207,11 +205,11 @@ export async function startGeneration(projectId: string, issueKey: string, repos
     if (existing.status === "DRAFT" && artifacts.length) {
       throw new AppError("A draft already exists. Use 'Update Specs' to refine it or discard it first.", 409);
     }
-    const repoChanged = existing.repository !== target.fullName;
+    const repoChanged = existing.repository !== target.fullName || changeProvider(existing) !== target.provider;
     if (repoChanged && artifacts.length) throw new AppError("The draft belongs to another repository. Discard it first to switch the repository.", 409);
     await db.specChange.update({
       where: { id: existing.id },
-      data: { repository: target.fullName, baseBranch: target.baseBranch, ...(repoChanged ? { baseCommitSha: null } : {}) },
+      data: { repoProvider: target.provider, repository: target.fullName, baseBranch: target.baseBranch, ...(repoChanged ? { baseCommitSha: null } : {}) },
     });
     return startRun(existing.id, "GENERATE");
   }
@@ -225,6 +223,7 @@ export async function startGeneration(projectId: string, issueKey: string, repos
       issueKey: ticket.key.toUpperCase(),
       changeId: deriveChangeId(ticket.key, ticket.summary),
       status: "GENERATING",
+      repoProvider: target.provider,
       repository: target.fullName,
       baseBranch: target.baseBranch,
     },
@@ -253,11 +252,10 @@ export function cancelRun(specChangeId: string) {
   return runRegistry.abort(specChangeId);
 }
 
-async function snapshotFor(change: { repository: string; baseCommitSha: string | null }) {
+async function snapshotFor(change: { repoProvider: string; repository: string; baseCommitSha: string | null }) {
   if (!change.baseCommitSha) return null;
   try {
-    const { octokit } = await githubFromSettings();
-    return await ensureRepoSnapshot(octokit, parseRepo(change.repository), change.baseCommitSha);
+    return await ensureRepoSnapshot(await scmFor(changeProvider(change)), change.repository, change.baseCommitSha);
   } catch {
     return null;
   }
@@ -321,15 +319,14 @@ export async function publishChange(projectId: string, issueKey: string) {
     );
   }
 
-  const { octokit } = await githubFromSettings();
-  const ref = parseRepo(change.repository);
+  const scm = await scmFor(changeProvider(change));
   const artifacts = await listArtifacts(change.id);
   const files = artifacts.map((a) => ({ path: `openspec/changes/${change.changeId}/${a.filePath}`, content: a.content }));
   if (!artifacts.some((a) => a.filePath === ".openspec.yaml")) {
     files.push({ path: `openspec/changes/${change.changeId}/.openspec.yaml`, content: defaultChangeMeta() });
   }
   const branch = deriveBranchName(change.issueKey, change.changeId);
-  const result = await publishBranch(octokit, ref, {
+  const result = await publishBranch(scm, change.repository, {
     baseBranch: change.baseBranch || "main",
     branch,
     message: `docs(spec): add OpenSpec for ${change.issueKey}\n\nOpenSpec change: openspec/changes/${change.changeId}\nGenerated with SpecHub.`,
@@ -352,16 +349,19 @@ export async function publishChange(projectId: string, issueKey: string) {
 }
 
 /** Imports specs that already exist in the repository (base branch or a ticket branch). */
-export async function importExisting(projectId: string, issueKey: string, source: { repository?: string | null; ref: string; path: string }) {
+export async function importExisting(
+  projectId: string,
+  issueKey: string,
+  source: { provider?: ScmKind | null; repository?: string | null; ref: string; path: string },
+) {
   const key = issueKey.toUpperCase();
   const existing = await findChange(projectId, key);
   if (existing) throw new AppError("This ticket already has specs in SpecHub. Discard them first.", 409);
 
-  const target = pickRepository(await getProject(projectId), source.repository);
-  const { octokit } = await githubFromSettings();
-  const ref = parseRepo(target.fullName);
+  const target = pickRepository(await getProject(projectId), { provider: source.provider ?? undefined, fullName: source.repository ?? undefined });
+  const scm = await scmFor(target.provider);
   if (!/^openspec\/changes\/(archive\/)?[^/]+$/.test(source.path)) throw new AppError("Invalid spec path.");
-  const { files, headSha } = await readRemoteDirectory(octokit, ref, source.ref, source.path);
+  const { files, headSha } = await readRemoteDirectory(scm, target.fullName, source.ref, source.path);
   if (!files.length) throw new AppError(`No files found in ${source.path}@${source.ref}.`, 404);
 
   const jira = await JiraClient.fromSettings();
@@ -369,7 +369,7 @@ export async function importExisting(projectId: string, issueKey: string, source
   const folder = source.path.split("/").pop()!;
   const changeId = folder.replace(/^\d{4}-\d{2}-\d{2}-/, "");
   const isFeatureBranch = source.ref !== target.baseBranch;
-  const htmlBase = (await octokit.rest.repos.get({ owner: ref.owner, repo: ref.repo })).data.html_url;
+  const { webUrl } = await scm.getRepo(target.fullName);
 
   const change = await db.specChange.create({
     data: {
@@ -378,11 +378,12 @@ export async function importExisting(projectId: string, issueKey: string, source
       issueKey: key,
       changeId,
       status: isFeatureBranch ? "PUBLISHED" : "DRAFT",
-      repository: ref.full,
+      repoProvider: target.provider,
+      repository: target.fullName,
       baseBranch: target.baseBranch,
       baseCommitSha: isFeatureBranch ? null : headSha,
       branch: isFeatureBranch ? source.ref : null,
-      branchUrl: isFeatureBranch ? `${htmlBase}/tree/${encodeURI(source.ref)}` : null,
+      branchUrl: isFeatureBranch ? scm.treeUrl(webUrl, source.ref) : null,
       publishedCommitSha: isFeatureBranch ? headSha : null,
       publishedAt: isFeatureBranch ? new Date() : null,
     },

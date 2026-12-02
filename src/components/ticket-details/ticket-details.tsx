@@ -36,13 +36,15 @@ import { cn } from "@/lib/utils";
 import type { TicketDetail } from "@/lib/jira/types";
 import type { SpecChangeView, ValidationView } from "@/lib/specs/types";
 import type { ProjectView } from "@/lib/projects";
+import { SCM_LABEL, type ExistingDetection, type ScmKind } from "@/lib/scm/types";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
-interface ExistingDetection {
-  specs: { repository: string; source: string; ref: string; path: string; changeId: string; archived: boolean; url: string }[];
-  branches: { repository: string; name: string; url: string }[];
-  errors?: string[];
-}
+// Repo picker values are provider-qualified: "github:owner/repo" / "gitlab:group/sub/project".
+const repoValue = (r: { provider: ScmKind; fullName: string }) => `${r.provider}:${r.fullName}`;
+const parseRepoValue = (v: string) => {
+  const i = v.indexOf(":");
+  return { provider: v.slice(0, i) as ScmKind, repository: v.slice(i + 1) };
+};
 
 type Action = "generate" | "refine" | "undo" | "validate" | "publish" | "cancel" | "discard" | "import" | null;
 
@@ -63,7 +65,9 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
   const [action, setAction] = useState<Action>(null);
   // Target repository for (re-)generation; defaults to the failed change's repository or the project's first one.
   const [repoChoice, setRepoChoice] = useState<string | null>(null);
-  const targetRepo = repoChoice ?? change?.repository ?? project.repositories[0]?.fullName ?? "";
+  const targetRepo =
+    repoChoice ??
+    (change ? repoValue({ provider: change.repoProvider, fullName: change.repository }) : project.repositories[0] ? repoValue(project.repositories[0]) : "");
   const [tab, setTab] = useState<string | null>(null);
 
   const refreshAll = useCallback(async () => {
@@ -92,7 +96,7 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
   };
 
   const generate = () =>
-    run("generate", () => api(`${specUrl}/generate`, { method: "POST", json: { repository: targetRepo || undefined } })).then((ok) => ok && setTab("activity"));
+    run("generate", () => api(`${specUrl}/generate`, { method: "POST", json: targetRepo ? parseRepoValue(targetRepo) : {} })).then((ok) => ok && setTab("activity"));
   const refine = (instruction: string) => run("refine", () => api(`${specUrl}/refine`, { method: "POST", json: { instruction } }));
   const undo = () => run("undo", () => api(`${specUrl}/undo`, { method: "POST" }), "Last agent change undone");
   const validate = () =>
@@ -112,13 +116,13 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
   const discard = () => {
     const msg =
       change?.status === "PUBLISHED"
-        ? "Remove the local SpecHub record? The GitHub branch is NOT deleted."
+        ? `Remove the local SpecHub record? The ${SCM_LABEL[change.repoProvider]} branch is NOT deleted.`
         : "Discard the spec draft for this ticket? This cannot be undone.";
     if (!window.confirm(msg)) return;
     void run("discard", () => api(specUrl, { method: "DELETE" }), "Draft discarded");
   };
-  const importSpecs = (repository: string, ref: string, path: string) =>
-    run("import", () => api(`${specUrl}/import`, { method: "POST", json: { repository, ref, path } }), "Existing specs imported");
+  const importSpecs = (provider: ScmKind, repository: string, ref: string, path: string) =>
+    run("import", () => api(`${specUrl}/import`, { method: "POST", json: { provider, repository, ref, path } }), "Existing specs imported");
   const repoPicker =
     project.repositories.length > 1 ? (
       <RepoPicker repositories={project.repositories} value={targetRepo} onChange={setRepoChoice} disabled={action !== null} />
@@ -287,16 +291,16 @@ function RepoPicker({
 }) {
   return (
     <Select value={value} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger size="sm" className="max-w-72" title="Target repository – specs and the feature branch are created here; all project repositories are read as context">
+      <SelectTrigger size="sm" className="max-w-[28rem]" title="Target repository – specs and the feature branch are created here; all project repositories are read as context">
         <GitBranch className="size-3.5 text-muted-foreground" />
         <SelectValue placeholder="Target repository" />
       </SelectTrigger>
       <SelectContent>
         {repositories.map((r, i) => (
-          <SelectItem key={r.fullName} value={r.fullName}>
+          <SelectItem key={repoValue(r)} value={repoValue(r)}>
             {r.fullName}
             <span className="text-muted-foreground">
-              @{r.baseBranch}
+              @{r.baseBranch} · {SCM_LABEL[r.provider]}
               {i === 0 ? " · default" : ""}
             </span>
           </SelectItem>
@@ -327,13 +331,13 @@ function NoSpecsPanel({
   detection?: ExistingDetection;
   detectionLoading: boolean;
   detectionError?: Error;
-  onImport: (repository: string, ref: string, path: string) => void;
+  onImport: (provider: ScmKind, repository: string, ref: string, path: string) => void;
 }) {
   if (noRepository) {
     return (
       <div className="flex flex-wrap items-center gap-3">
         <FileCode2 className="size-5 text-muted-foreground" />
-        <div className="flex-1 text-sm text-muted-foreground">This project has no GitHub repository yet. Add one to generate specs.</div>
+        <div className="flex-1 text-sm text-muted-foreground">This project has no repository yet. Add one to generate specs.</div>
         <Button asChild size="sm" variant="outline">
           <a href={`/projects?id=${encodeURIComponent(projectId)}`}>Edit project</a>
         </Button>
@@ -380,7 +384,7 @@ function ExistingList({
   multiRepo,
 }: {
   detection: ExistingDetection;
-  onImport: (repository: string, ref: string, path: string) => void;
+  onImport: (provider: ScmKind, repository: string, ref: string, path: string) => void;
   busy: boolean;
   multiRepo: boolean;
 }) {
@@ -392,7 +396,11 @@ function ExistingList({
         <ul className="mt-1 w-full space-y-1.5">
           {detection.specs.map((s) => (
             <li key={`${s.repository}:${s.ref}:${s.path}`} className="flex flex-wrap items-center gap-2 text-xs">
-              {multiRepo && <span className="font-medium">{s.repository}</span>}
+              {multiRepo && (
+                <span className="font-medium">
+                  {s.repository} <span className="font-normal text-muted-foreground">({SCM_LABEL[s.provider]})</span>
+                </span>
+              )}
               <code className="rounded bg-muted px-1">{s.path}</code>
               <span className="text-muted-foreground">
                 on <code>{s.ref}</code>
@@ -404,7 +412,7 @@ function ExistingList({
                   <ExternalLink /> Open
                 </a>
               </Button>
-              <Button size="xs" variant="outline" disabled={busy} onClick={() => onImport(s.repository, s.ref, s.path)}>
+              <Button size="xs" variant="outline" disabled={busy} onClick={() => onImport(s.provider, s.repository, s.ref, s.path)}>
                 <Download /> Import
               </Button>
             </li>
@@ -540,7 +548,7 @@ function PublishedPanel({ change, onDiscard, busy }: { change: SpecChangeView; o
             Published to <code className="rounded bg-muted px-1">{change.branch}</code>
           </div>
           <div className="text-xs text-muted-foreground">
-            {change.repository}
+            {SCM_LABEL[change.repoProvider]} · {change.repository}
             {change.publishedCommitSha ? ` · commit ${change.publishedCommitSha.slice(0, 7)}` : ""}
             {change.publishedAt ? ` · ${new Date(change.publishedAt).toLocaleString()}` : ""}
           </div>
@@ -551,7 +559,7 @@ function PublishedPanel({ change, onDiscard, busy }: { change: SpecChangeView; o
         {change.branchUrl && (
           <Button asChild size="sm">
             <a href={change.branchUrl} target="_blank" rel="noreferrer">
-              <ExternalLink /> Open GitHub Branch
+              <ExternalLink /> Open {SCM_LABEL[change.repoProvider]} Branch
             </a>
           </Button>
         )}

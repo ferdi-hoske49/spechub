@@ -23,6 +23,9 @@ model Settings {
   githubApiUrl         String? // optional, for GitHub Enterprise Server
   githubTokenEnc       String?
 
+  gitlabBaseUrl        String? // e.g. https://gitlab.com or a self-hosted instance (without /api/v4)
+  gitlabTokenEnc       String?
+
   llmProvider          String? // pi-ai provider id, e.g. "anthropic"
   llmModel             String? // model id, e.g. "claude-sonnet-4-5"
   llmApiKeyEnc         String?
@@ -54,13 +57,14 @@ model Project {
 model ProjectRepository {
   id         String @id @default(cuid())
   projectId  String
-  fullName   String // owner/repo
+  provider   String @default("github") // "github" | "gitlab"
+  fullName   String // GitHub: owner/repo · GitLab: group/(subgroup/)project
   baseBranch String @default("main")
   position   Int    @default(0)
 
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
-  @@unique([projectId, fullName])
+  @@unique([projectId, provider, fullName])
 }
 
 /// One OpenSpec change per Jira ticket and project (written to one target repository of the project).
@@ -71,7 +75,8 @@ model SpecChange {
   issueKey           String
   changeId           String // OpenSpec change folder name, e.g. dev-142-api-key-management
   status             String  @default("GENERATING") // GENERATING | DRAFT | PUBLISHED | ERROR
-  repository         String // owner/repo
+  repoProvider       String  @default("github") // "github" | "gitlab"
+  repository         String // full path of the target repository
   baseBranch         String
   baseCommitSha      String?
   branch             String?

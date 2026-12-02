@@ -25,14 +25,17 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, fetcher } from "@/lib/client/api";
 import { cn } from "@/lib/utils";
 import type { JiraBoard } from "@/lib/jira/types";
 import type { ProjectView } from "@/lib/projects";
+import { SCM_KINDS, SCM_LABEL, type ScmKind, type ScmRepoInfo } from "@/lib/scm/types";
 
 const NEW = "new";
 
 interface RepoRow {
+  provider: ScmKind;
   fullName: string;
   baseBranch: string;
   check?: { state: "running" | "ok" | "error"; message?: string };
@@ -46,9 +49,9 @@ interface Form {
   repositories: RepoRow[];
 }
 
-type GithubRepo = { fullName: string; defaultBranch: string; canPush: boolean; private: boolean };
-
-const emptyForm: Form = { name: "", jiraBoardId: null, jiraBoardName: "", onlyMyTickets: true, repositories: [{ fullName: "", baseBranch: "main" }] };
+const emptyRow = (provider: ScmKind = "github"): RepoRow => ({ provider, fullName: "", baseBranch: "main" });
+const emptyForm: Form = { name: "", jiraBoardId: null, jiraBoardName: "", onlyMyTickets: true, repositories: [emptyRow()] };
+const PATH_PLACEHOLDER: Record<ScmKind, string> = { github: "owner/repo", gitlab: "group/subgroup/project" };
 
 function toForm(p: ProjectView): Form {
   return {
@@ -56,7 +59,7 @@ function toForm(p: ProjectView): Form {
     jiraBoardId: p.jiraBoardId,
     jiraBoardName: p.jiraBoardName,
     onlyMyTickets: p.onlyMyTickets,
-    repositories: p.repositories.length ? p.repositories.map((r) => ({ ...r })) : [{ fullName: "", baseBranch: "main" }],
+    repositories: p.repositories.length ? p.repositories.map((r) => ({ ...r })) : [emptyRow()],
   };
 }
 
@@ -97,6 +100,7 @@ export function ProjectsManager() {
             <span className="w-full truncate text-sm">{p.name}</span>
             <span className="w-full truncate text-[11px] font-normal text-muted-foreground">
               {p.jiraBoardName || "no board"} · {p.repositories.length} repo{p.repositories.length === 1 ? "" : "s"}
+              {p.repositories.some((r) => r.provider === "gitlab") ? (p.repositories.some((r) => r.provider === "github") ? " (GitHub + GitLab)" : " (GitLab)") : ""}
             </span>
           </button>
         ))}
@@ -139,9 +143,10 @@ function ProjectEditor({
   const [boards, setBoards] = useState<JiraBoard[] | null>(null);
   const [boardFilter, setBoardFilter] = useState("");
   const [loadingBoards, setLoadingBoards] = useState(false);
-  const [repos, setRepos] = useState<GithubRepo[] | null>(null);
-  const [loadingRepos, setLoadingRepos] = useState(false);
+  const [repos, setRepos] = useState<Partial<Record<ScmKind, ScmRepoInfo[]>>>({});
+  const [loadingRepos, setLoadingRepos] = useState<ScmKind | null>(null);
   const [branches, setBranches] = useState<Record<string, string[]>>({});
+  const branchKey = (r: { provider: ScmKind; fullName: string }) => `${r.provider}:${r.fullName.trim()}`;
 
   const setRepo = (i: number, patch: Partial<RepoRow>) =>
     setForm((f) => ({ ...f, repositories: f.repositories.map((r, j) => (j === i ? { ...r, ...patch } : r)) }));
@@ -166,24 +171,30 @@ function ProjectEditor({
     }
   };
 
-  const loadRepos = async () => {
-    setLoadingRepos(true);
+  const loadRepos = async (provider: ScmKind) => {
+    setLoadingRepos(provider);
     try {
-      const r = await api<{ repos: GithubRepo[] }>("/api/github/repos", { method: "POST", json: {} });
-      setRepos(r.repos);
-      if (!r.repos.length) toast.warning("The GitHub token has no access to any repository (check its resource owner / SSO authorisation).");
+      const r = await api<{ repos: ScmRepoInfo[] }>("/api/scm/repos", { method: "POST", json: { provider } });
+      setRepos((x) => ({ ...x, [provider]: r.repos }));
+      if (!r.repos.length)
+        toast.warning(
+          provider === "github"
+            ? "The GitHub token has no access to any repository (check its resource owner / SSO authorisation)."
+            : "The GitLab token has no project with at least Developer access.",
+        );
     } catch (err) {
       toast.error((err as Error).message);
     } finally {
-      setLoadingRepos(false);
+      setLoadingRepos(null);
     }
   };
 
-  const loadBranches = async (repository: string) => {
-    if (!repository.includes("/") || branches[repository]) return;
+  const loadBranches = async (row: { provider: ScmKind; fullName: string }) => {
+    const repository = row.fullName.trim();
+    if (!repository.includes("/") || branches[branchKey(row)]) return;
     try {
-      const r = await api<{ branches: string[] }>("/api/github/branches", { method: "POST", json: { repository } });
-      setBranches((b) => ({ ...b, [repository]: r.branches }));
+      const r = await api<{ branches: string[] }>("/api/scm/branches", { method: "POST", json: { provider: row.provider, repository } });
+      setBranches((b) => ({ ...b, [branchKey(row)]: r.branches }));
     } catch {
       /* shown by "Check" */
     }
@@ -193,17 +204,17 @@ function ProjectEditor({
     const row = form.repositories[i];
     setRepo(i, { check: { state: "running" } });
     try {
-      const r = await api<{ repo: { fullName: string; defaultBranch: string; canPush: boolean } | null; baseBranch: string; baseBranchExists: boolean | null }>(
-        "/api/settings/test-github",
-        { method: "POST", json: { repository: row.fullName, baseBranch: row.baseBranch } },
-      );
+      const r = await api<{ repo: ScmRepoInfo | null; baseBranch: string; baseBranchExists: boolean | null }>("/api/settings/test-scm", {
+        method: "POST",
+        json: { provider: row.provider, repository: row.fullName, baseBranch: row.baseBranch },
+      });
       const problems: string[] = [];
       if (r.repo && !r.repo.canPush) problems.push("no write access");
       if (r.baseBranchExists === false) problems.push(`branch “${r.baseBranch}” not found (default: ${r.repo?.defaultBranch})`);
       setRepo(i, {
         check: problems.length ? { state: "error", message: problems.join(" · ") } : { state: "ok", message: `write access · ${r.baseBranch}` },
       });
-      void loadBranches(row.fullName);
+      void loadBranches(row);
     } catch (err) {
       setRepo(i, { check: { state: "error", message: (err as Error).message } });
     }
@@ -217,7 +228,7 @@ function ProjectEditor({
         jiraBoardId: form.jiraBoardId,
         jiraBoardName: form.jiraBoardName,
         onlyMyTickets: form.onlyMyTickets,
-        repositories: form.repositories.filter((r) => r.fullName.trim()).map(({ fullName, baseBranch }) => ({ fullName, baseBranch })),
+        repositories: form.repositories.filter((r) => r.fullName.trim()).map(({ provider, fullName, baseBranch }) => ({ provider, fullName, baseBranch })),
       };
       const saved = project
         ? await api<ProjectView>(`/api/projects/${project.id}`, { method: "PUT", json: payload })
@@ -235,7 +246,7 @@ function ProjectEditor({
   const remove = async () => {
     if (!project) return;
     const msg = project.changeCount
-      ? `Delete project “${project.name}” and its ${project.changeCount} local spec draft(s)? GitHub branches are not touched.`
+      ? `Delete project “${project.name}” and its ${project.changeCount} local spec draft(s)? Remote branches are not touched.`
       : `Delete project “${project.name}”?`;
     if (!window.confirm(msg)) return;
     try {
@@ -254,7 +265,7 @@ function ProjectEditor({
 
   return (
     <div className="space-y-6">
-      <Section icon={FolderKanban} title={project ? project.name : "New project"} description="A project combines one Jira board with one or more GitHub repositories.">
+      <Section icon={FolderKanban} title={project ? project.name : "New project"} description="A project combines one Jira board with one or more GitHub or GitLab repositories.">
         <Field label="Name">
           <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. DeveloperHub" />
         </Field>
@@ -309,30 +320,42 @@ function ProjectEditor({
       <Section
         icon={GitBranch}
         title="Repositories"
-        description="The agent reads all repositories of the project. Specs and the feature branch are created in the target repository chosen per ticket – the first one is the default."
+        description="GitHub and GitLab repositories can be mixed. The agent reads all repositories of the project. Specs and the feature branch are created in the target repository chosen per ticket – the first one is the default."
       >
         <div className="space-y-2">
           {form.repositories.map((r, i) => (
             <div key={i} className="space-y-1.5 rounded-lg border p-3">
               <div className="flex flex-wrap items-center gap-2">
+                <Select value={r.provider} onValueChange={(v) => setRepo(i, { provider: v as ScmKind, check: undefined })}>
+                  <SelectTrigger className="w-28" title="Git hosting provider">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {SCM_KINDS.map((k) => (
+                      <SelectItem key={k} value={k}>
+                        {SCM_LABEL[k]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
                 <Input
                   value={r.fullName}
                   onChange={(e) => setRepo(i, { fullName: e.target.value, check: undefined })}
-                  onBlur={() => void loadBranches(r.fullName.trim())}
-                  placeholder="owner/repo"
-                  list="spechub-repos"
-                  className="min-w-56 flex-[2]"
+                  onBlur={() => void loadBranches(r)}
+                  placeholder={PATH_PLACEHOLDER[r.provider]}
+                  list={`spechub-repos-${r.provider}`}
+                  className="min-w-40 flex-1"
                 />
                 <Input
                   value={r.baseBranch}
                   onChange={(e) => setRepo(i, { baseBranch: e.target.value, check: undefined })}
                   placeholder="main"
                   list={`spechub-branches-${i}`}
-                  className="min-w-28 flex-1"
+                  className="w-32"
                   title="Base branch"
                 />
                 <datalist id={`spechub-branches-${i}`}>
-                  {(branches[r.fullName.trim()] ?? []).map((b) => (
+                  {(branches[branchKey(r)] ?? []).map((b) => (
                     <option key={b} value={b} />
                   ))}
                 </datalist>
@@ -370,21 +393,33 @@ function ProjectEditor({
               </div>
             </div>
           ))}
-          <datalist id="spechub-repos">
-            {(repos ?? []).map((r) => (
-              <option key={r.fullName} value={r.fullName}>
-                {r.canPush ? "" : "(read-only)"}
-              </option>
-            ))}
-          </datalist>
+          {SCM_KINDS.map((k) => (
+            <datalist key={k} id={`spechub-repos-${k}`}>
+              {(repos[k] ?? []).map((r) => (
+                <option key={r.fullName} value={r.fullName}>
+                  {r.canPush ? "" : "(read-only)"}
+                </option>
+              ))}
+            </datalist>
+          ))}
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => setForm((f) => ({ ...f, repositories: [...f.repositories, { fullName: "", baseBranch: "main" }] }))}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setForm((f) => ({ ...f, repositories: [...f.repositories, emptyRow(f.repositories.at(-1)?.provider)] }))}
+            >
               <Plus /> Add repository
             </Button>
-            <Button variant="ghost" size="sm" onClick={loadRepos} disabled={loadingRepos}>
-              {loadingRepos && <Loader2 className="animate-spin" />} Load my GitHub repositories
-            </Button>
-            {repos && <span className="text-[11px] text-muted-foreground">{repos.length} repositories available – start typing in a repository field.</span>}
+            {SCM_KINDS.map((k) => (
+              <Button key={k} variant="ghost" size="sm" onClick={() => void loadRepos(k)} disabled={loadingRepos !== null}>
+                {loadingRepos === k && <Loader2 className="animate-spin" />} Load {SCM_LABEL[k]} {k === "gitlab" ? "projects" : "repositories"}
+              </Button>
+            ))}
+            {SCM_KINDS.filter((k) => repos[k]).map((k) => (
+              <span key={k} className="text-[11px] text-muted-foreground">
+                {repos[k]!.length} {SCM_LABEL[k]} repositories available
+              </span>
+            ))}
           </div>
         </div>
       </Section>

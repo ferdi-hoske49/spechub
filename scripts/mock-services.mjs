@@ -5,6 +5,7 @@
  *   Jira  (REST v2 + Agile)          http://localhost:4010
  *   GitHub (REST subset for Octokit) http://localhost:4011
  *   LLM   (OpenAI-compatible, scripted spec agent) http://localhost:4012/v1
+ *   GitLab (REST v4 subset)          http://localhost:4013 (project acme/platform/shop-api)
  *
  * Usage: node scripts/mock-services.mjs
  * Settings: Jira URL http://localhost:4010 (any e-mail/token; DEV-142 and DEV-150 are assigned to the current user), GitHub API URL http://localhost:4011 (any token),
@@ -20,6 +21,7 @@ import { execFileSync } from "node:child_process";
 const JIRA_PORT = Number(process.env.MOCK_JIRA_PORT ?? 4010);
 const GH_PORT = Number(process.env.MOCK_GITHUB_PORT ?? 4011);
 const LLM_PORT = Number(process.env.MOCK_LLM_PORT ?? 4012);
+const GL_PORT = Number(process.env.MOCK_GITLAB_PORT ?? 4013);
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -333,6 +335,124 @@ const github = http.createServer(async (req, res) => {
 });
 
 /* ------------------------------------------------------------------ */
+/* GitLab (REST v4 subset) – shares the content-addressed object store  */
+/* ------------------------------------------------------------------ */
+
+const GL_PROJECT = { id: 42, path: "acme/platform/shop-api" };
+const glFiles = {
+  "README.md": "# Shop API\n\nSpring Boot 3 service (Java 21) that exposes the public shop API for partners.\n\n- `./mvnw test` runs JUnit 5 tests\n",
+  "pom.xml": "<project>\n  <artifactId>shop-api</artifactId>\n  <dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies>\n</project>\n",
+  "src/main/java/com/acme/shopapi/ShopApiApplication.java": "package com.acme.shopapi;\n\n@SpringBootApplication\npublic class ShopApiApplication {}\n",
+  "src/main/java/com/acme/shopapi/security/PartnerAuthFilter.java": "package com.acme.shopapi.security;\n\n/** Authenticates partner requests – currently with user credentials (Basic auth). */\npublic class PartnerAuthFilter extends OncePerRequestFilter {}\n",
+  "src/main/java/com/acme/shopapi/orders/OrderController.java": "package com.acme.shopapi.orders;\n\n@RestController\n@RequestMapping(\"/partner/orders\")\npublic class OrderController {}\n",
+  // An existing (unpublished) change on the base branch – lets SpecHub import it and exercises "update" commit actions.
+  "openspec/changes/dev-150-vat-rounding/proposal.md":
+    "# Proposal\n\n## Why\n\nVAT is rounded per line item.\n\n## What Changes\n\n- Round VAT on the invoice total\n\n## Capabilities\n\n### New Capabilities\n- `invoice-vat`: VAT calculation of invoices\n\n### Modified Capabilities\n- None\n\n## Impact\n\n- invoice calculation\n",
+  "openspec/changes/dev-150-vat-rounding/specs/invoice-vat/spec.md":
+    "## ADDED Requirements\n\n### Requirement: VAT on invoice total\nThe system SHALL calculate VAT on the invoice total.\n\n#### Scenario: Rounded once\n- **WHEN** an invoice has several line items\n- **THEN** VAT is rounded once on the total\n",
+  "openspec/changes/dev-150-vat-rounding/tasks.md": "# Tasks\n\n## 1. Implementation\n\n- [ ] 1.1 Round VAT on the total and verify with a JUnit test\n",
+};
+let glRefs;
+{
+  const tree = makeTree(glFiles);
+  const commit = sha1("commit-initial-gitlab");
+  ghState.commits.set(commit, { tree, parents: [], message: "initial" });
+  glRefs = new Map([["main", commit]]);
+}
+const glProjectJson = () => ({
+  id: GL_PROJECT.id,
+  path_with_namespace: GL_PROJECT.path,
+  default_branch: "main",
+  visibility: "private",
+  web_url: `http://localhost:${GL_PORT}/${GL_PROJECT.path}`,
+  permissions: { project_access: null, group_access: null }, // inherited membership → only visible via members/all
+});
+const glBranchJson = (name) => ({ name, commit: { id: glRefs.get(name) } });
+
+const gitlab = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://localhost:${GL_PORT}`);
+  const raw = url.pathname; // keep %2F-encoded ids / file paths intact
+  const method = req.method;
+  if (!req.headers["private-token"]) return send(res, 401, { message: "401 Unauthorized" });
+  if (raw === "/api/v4/user") return send(res, 200, { id: 7, username: "mock-gitlab-user" });
+  if (raw === "/api/v4/projects" && method === "GET") return send(res, 200, [glProjectJson()]);
+  const m0 = raw.match(/^\/api\/v4\/projects\/([^/]+)(\/.*)?$/);
+  if (!m0) return send(res, 404, { message: "404 Not Found" });
+  const id = decodeURIComponent(m0[1]);
+  if (id !== GL_PROJECT.path && id !== String(GL_PROJECT.id)) return send(res, 404, { message: "404 Project Not Found" });
+  const rest = m0[2] ?? "";
+  if (rest === "" && method === "GET") return send(res, 200, glProjectJson());
+  if (rest === "/members/all/7") return send(res, 200, { id: 7, username: "mock-gitlab-user", access_level: 30 });
+
+  if (rest === "/repository/branches" && method === "GET") {
+    const search = url.searchParams.get("search") ?? "";
+    const names = [...glRefs.keys()].filter((n) =>
+      !search ? true : search.startsWith("^") ? n.toLowerCase().startsWith(search.slice(1).toLowerCase()) : n.toLowerCase().includes(search.toLowerCase()),
+    );
+    return send(res, 200, names.map(glBranchJson));
+  }
+  if (rest === "/repository/branches" && method === "POST") {
+    const branch = url.searchParams.get("branch");
+    const ref = url.searchParams.get("ref");
+    if (glRefs.has(branch)) return send(res, 400, { message: "Branch already exists" });
+    const sha = ghState.commits.has(ref) ? ref : glRefs.get(ref);
+    if (!sha) return send(res, 400, { message: "Invalid reference name" });
+    glRefs.set(branch, sha);
+    return send(res, 201, glBranchJson(branch));
+  }
+  let m = rest.match(/^\/repository\/branches\/(.+)$/);
+  if (m) {
+    const name = decodeURIComponent(m[1]);
+    if (method === "DELETE") {
+      glRefs.delete(name);
+      console.log(`[gitlab] deleted branch ${name}`);
+      return send(res, 204, {});
+    }
+    return glRefs.has(name) ? send(res, 200, glBranchJson(name)) : send(res, 404, { message: "404 Branch Not Found" });
+  }
+  const commitOf = (ref) => ghState.commits.get(ref) ?? ghState.commits.get(glRefs.get(ref));
+  if (rest === "/repository/archive.tar.gz") {
+    const ref = url.searchParams.get("sha");
+    const sha = ghState.commits.has(ref) ? ref : glRefs.get(ref);
+    return sha ? send(res, 200, tarball(sha), { "Content-Type": "application/gzip" }) : send(res, 404, { message: "404 Not Found" });
+  }
+  if (rest === "/repository/tree") {
+    const c = commitOf(url.searchParams.get("ref"));
+    if (!c) return send(res, 404, { message: "404 Tree Not Found" });
+    const dir = (url.searchParams.get("path") ?? "").replace(/\/+$/, "");
+    const entries = recursiveTree(c.tree).filter((e) => !dir || e.path.startsWith(dir + "/"));
+    if (dir && !entries.length) return send(res, 404, { message: "404 Tree Not Found" });
+    return send(res, 200, entries.map((e) => ({ path: e.path, type: e.type, name: e.path.split("/").pop() })));
+  }
+  m = rest.match(/^\/repository\/files\/([^/]+)(\/raw)?$/);
+  if (m) {
+    const filePath = decodeURIComponent(m[1]);
+    const c = commitOf(url.searchParams.get("ref"));
+    const content = c ? filesOfTree(c.tree)[filePath] : undefined;
+    if (content === undefined) return send(res, 404, { message: "404 File Not Found" });
+    if (method === "HEAD") return send(res, 200, {});
+    return m[2] ? send(res, 200, Buffer.from(content), { "Content-Type": "text/plain" }) : send(res, 200, { file_path: filePath, content: Buffer.from(content).toString("base64"), encoding: "base64" });
+  }
+  if (rest === "/repository/commits" && method === "POST") {
+    const b = await readBody(req);
+    const head = glRefs.get(b.branch);
+    if (!head) return send(res, 400, { message: "You can only create or edit files when you are on a branch" });
+    const files = filesOfTree(ghState.commits.get(head).tree);
+    for (const a of b.actions ?? []) {
+      if (a.action === "create" && files[a.file_path] !== undefined) return send(res, 400, { message: `A file with this name already exists: ${a.file_path}` });
+      if (a.action === "update" && files[a.file_path] === undefined) return send(res, 400, { message: `A file with this name doesn't exist: ${a.file_path}` });
+      files[a.file_path] = a.content;
+    }
+    const sha = sha1("glcommit" + b.commit_message + Date.now());
+    ghState.commits.set(sha, { tree: makeTree(files), parents: [head], message: b.commit_message });
+    glRefs.set(b.branch, sha);
+    console.log(`[gitlab] ${GL_PROJECT.path}: commit ${sha.slice(0, 7)} on ${b.branch} (${(b.actions ?? []).map((a) => `${a.action} ${a.file_path}`).join(", ")})`);
+    return send(res, 201, { id: sha, short_id: sha.slice(0, 8) });
+  }
+  send(res, 404, { message: `Mock: no route ${method} ${rest}` });
+});
+
+/* ------------------------------------------------------------------ */
 /* LLM – OpenAI-compatible chat completions with a scripted agent       */
 /* ------------------------------------------------------------------ */
 
@@ -451,4 +571,5 @@ const llm = http.createServer(async (req, res) => {
 
 jira.listen(JIRA_PORT, () => console.log(`[mock] Jira   http://localhost:${JIRA_PORT}`));
 github.listen(GH_PORT, () => console.log(`[mock] GitHub http://localhost:${GH_PORT}  (repos ${Object.keys(REPOS).map((n) => `${OWNER}/${n}`).join(", ")}, base branch main)`));
+gitlab.listen(GL_PORT, () => console.log(`[mock] GitLab http://localhost:${GL_PORT}  (project ${GL_PROJECT.path}, base branch main)`));
 llm.listen(LLM_PORT, () => console.log(`[mock] LLM    http://localhost:${LLM_PORT}/v1  (model mock-spec-agent)`));
