@@ -16,8 +16,9 @@ RUN npm run build
 
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
-# tar is used to extract repository snapshots; ca-certificates for outbound HTTPS
-RUN apt-get update && apt-get install -y --no-install-recommends tar ca-certificates && rm -rf /var/lib/apt/lists/*
+# tar extracts repository snapshots; git backs the implementation workspaces; bubblewrap + socat enable the optional
+# Claude Code sandbox; ca-certificates for outbound HTTPS. Add the toolchains your repositories need (JDK, Go, …) here.
+RUN apt-get update && apt-get install -y --no-install-recommends tar git bubblewrap socat ca-certificates && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     DATABASE_URL=file:/data/spechub.db \

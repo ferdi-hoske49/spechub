@@ -3,7 +3,8 @@ import { Octokit } from "@octokit/rest";
 import { AppError } from "@/lib/errors";
 import type { GithubConfig } from "@/lib/settings";
 import type { ScmProvider } from "./provider";
-import type { ScmRepoInfo } from "./types";
+import { branchMoved } from "./errors";
+import type { CommitFileChange, PullRequestInfo, ScmRepoInfo } from "./types";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -146,6 +147,60 @@ export class GitHubProvider implements ScmProvider {
       return { commitSha: commit.data.sha };
     } catch (err) {
       wrap(err, "creating the feature branch");
+    }
+  }
+
+  async commitToBranch(fullName: string, opts: { branch: string; expectedHeadSha: string; message: string; changes: CommitFileChange[] }) {
+    const { owner, repo } = split(fullName);
+    try {
+      const head = await this.branchHead(fullName, opts.branch);
+      if (head !== opts.expectedHeadSha) throw branchMoved(fullName, opts.branch);
+      const baseCommit = await this.octokit.rest.git.getCommit({ owner, repo, commit_sha: opts.expectedHeadSha });
+      const tree: { path: string; mode: "100644" | "100755"; type: "blob"; sha: string | null }[] = [];
+      for (const c of opts.changes) {
+        if (c.action === "delete") {
+          tree.push({ path: c.path, mode: "100644", type: "blob", sha: null });
+          continue;
+        }
+        const blob = await this.octokit.rest.git.createBlob({ owner, repo, content: (c.content ?? Buffer.alloc(0)).toString("base64"), encoding: "base64" });
+        tree.push({ path: c.path, mode: c.executable ? "100755" : "100644", type: "blob", sha: blob.data.sha });
+      }
+      const newTree = await this.octokit.rest.git.createTree({ owner, repo, base_tree: baseCommit.data.tree.sha, tree: tree as never });
+      const commit = await this.octokit.rest.git.createCommit({ owner, repo, message: opts.message, tree: newTree.data.sha, parents: [opts.expectedHeadSha] });
+      try {
+        // force=false: fails unless the new commit is a fast-forward of the current head.
+        await this.octokit.rest.git.updateRef({ owner, repo, ref: `heads/${opts.branch}`, sha: commit.data.sha, force: false });
+      } catch (err) {
+        if ((err as any)?.status === 422) throw branchMoved(fullName, opts.branch);
+        throw err;
+      }
+      return { commitSha: commit.data.sha };
+    } catch (err) {
+      wrap(err, `pushing to ${opts.branch}`);
+    }
+  }
+
+  private toPr(p: any): PullRequestInfo {
+    return { url: p.html_url, number: p.number, draft: !!p.draft };
+  }
+
+  async findPullRequest(fullName: string, branch: string) {
+    const { owner, repo } = split(fullName);
+    try {
+      const prs = await this.octokit.rest.pulls.list({ owner, repo, head: `${owner}:${branch}`, state: "open", per_page: 5 });
+      return prs.data[0] ? this.toPr(prs.data[0]) : null;
+    } catch (err) {
+      wrap(err, "looking up pull requests");
+    }
+  }
+
+  async createPullRequest(fullName: string, opts: { branch: string; baseBranch: string; title: string; body: string; draft: boolean }) {
+    const { owner, repo } = split(fullName);
+    try {
+      const pr = await this.octokit.rest.pulls.create({ owner, repo, head: opts.branch, base: opts.baseBranch, title: opts.title, body: opts.body, draft: opts.draft });
+      return this.toPr(pr.data);
+    } catch (err) {
+      wrap(err, "creating the pull request");
     }
   }
 

@@ -1,8 +1,10 @@
 import "server-only";
 import { AppError } from "@/lib/errors";
 import type { GitlabConfig } from "@/lib/settings";
+import { nodeRequest } from "./http";
 import type { ScmProvider } from "./provider";
-import type { ScmRepoInfo } from "./types";
+import { branchMoved } from "./errors";
+import type { CommitFileChange, PullRequestInfo, ScmRepoInfo } from "./types";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -17,6 +19,7 @@ export class GitLabProvider implements ScmProvider {
   readonly kind = "gitlab" as const;
   private api: string;
   private userId: number | null = null;
+  private identity: Promise<string> | null = null;
 
   constructor(private cfg: GitlabConfig) {
     this.api = `${cfg.baseUrl.replace(/\/+$/, "").replace(/\/api\/v4$/, "")}/api/v4`;
@@ -31,27 +34,30 @@ export class GitLabProvider implements ScmProvider {
     return encodeURIComponent(fullName);
   }
 
-  private async raw(method: string, pathOrUrl: string, opts: { query?: Query; body?: unknown; what: string; allow404?: boolean }): Promise<Response | null> {
+  private async raw(
+    method: string,
+    pathOrUrl: string,
+    opts: { query?: Query; body?: unknown; what: string; allow404?: boolean; /** default application/json */ accept?: string },
+  ): Promise<Response | null> {
     const url = new URL(pathOrUrl.startsWith("http") ? pathOrUrl : this.api + pathOrUrl);
     for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
     let res: Response;
     try {
-      res = await fetch(url, {
+      // node:http(s) instead of fetch – see ./http.ts (GitLab rejects fetch's Sec-Fetch-Mode header with 406).
+      res = await nodeRequest(url, {
         method,
         headers: {
           "PRIVATE-TOKEN": this.cfg.token,
-          Accept: "application/json",
+          Accept: opts.accept ?? "application/json",
           ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
         },
         body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-        cache: "no-store",
-        redirect: "manual",
-        signal: AbortSignal.timeout(120_000),
+        timeoutMs: 120_000,
       });
     } catch (err) {
       throw new AppError(`GitLab is not reachable (${url.host}) while ${opts.what}: ${(err as Error).message}`, 502);
     }
-    if (res.status === 0 || res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+    if (res.status >= 300 && res.status < 400) {
       throw new AppError(`GitLab redirected the API request while ${opts.what} – check the base URL (and whether an SSO proxy blocks token access).`, 502);
     }
     if (res.status === 404 && opts.allow404) return null;
@@ -64,7 +70,11 @@ export class GitLabProvider implements ScmProvider {
         /* ignore */
       }
       if (res.status === 401) throw new AppError(`GitLab authentication failed while ${opts.what} (401). ${detail}`.trim(), 401);
-      if (res.status === 403) throw new AppError(`GitLab access denied while ${opts.what} (403). ${detail} – the token needs scope "api".`.trim(), 403);
+      if (res.status === 403) {
+        // Fine-grained tokens name the missing permission themselves; classic tokens need scope "api".
+        const hint = /fine-grained|permission/i.test(detail) ? "" : ' – a classic token needs scope "api", a fine-grained token the permissions listed in the README.';
+        throw new AppError(`GitLab access denied while ${opts.what} (403). ${detail}${hint}`.trim(), 403);
+      }
       if (res.status === 404) throw new AppError(`GitLab resource not found while ${opts.what} (404). Check the project path and token access.`, 404);
       const err = new AppError(`GitLab error while ${opts.what}: ${res.status} ${detail || res.statusText}`.trim(), res.status === 400 ? 400 : 502);
       (err as any).gitlabStatus = res.status;
@@ -108,25 +118,49 @@ export class GitLabProvider implements ScmProvider {
     return out.slice(0, max);
   }
 
-  async whoami() {
-    const me = await this.json("GET", "/user", { what: "authenticating" });
-    this.userId = me.id;
-    return me.username as string;
+  /**
+   * Username of the token owner. Fine-grained tokens without the user permission "User: Read" get a 403 on /user –
+   * the token is valid nevertheless (401 would mean invalid), so fall back to the token's own metadata.
+   */
+  whoami() {
+    this.identity ??= (async () => {
+      try {
+        const me = await this.json("GET", "/user", { what: "authenticating" });
+        this.userId = me.id;
+        return me.username as string;
+      } catch (err) {
+        if ((err as AppError).status !== 403) throw err;
+      }
+      try {
+        const t = await this.json("GET", "/personal_access_tokens/self", { what: "reading token details" });
+        this.userId = t?.user_id ?? null;
+        return `token “${t?.name ?? "?"}” (user #${t?.user_id ?? "?"})`;
+      } catch (err) {
+        if ((err as AppError).status !== 403) throw err;
+      }
+      return "fine-grained token (user details not permitted)";
+    })();
+    this.identity.catch(() => (this.identity = null));
+    return this.identity;
   }
 
-  private async accessLevel(p: any): Promise<number> {
+  /** Effective access level, or null when it cannot be determined with this token. */
+  private async accessLevel(p: any): Promise<number | null> {
     // Effective membership incl. inherited group membership – `permissions` does not always reflect it.
     try {
-      if (this.userId === null) await this.whoami();
-      const m = await this.json("GET", `/projects/${p.id}/members/all/${this.userId}`, { what: "checking permissions", allow404: true });
-      if (m?.access_level) return m.access_level;
+      await this.whoami();
+      if (this.userId !== null) {
+        const m = await this.json("GET", `/projects/${p.id}/members/all/${this.userId}`, { what: "checking permissions", allow404: true });
+        if (m?.access_level) return m.access_level;
+      }
     } catch {
       /* fall back */
     }
-    return Math.max(p.permissions?.project_access?.access_level ?? 0, p.permissions?.group_access?.access_level ?? 0);
+    const direct = [p.permissions?.project_access?.access_level, p.permissions?.group_access?.access_level].filter((x) => typeof x === "number");
+    return direct.length ? Math.max(...direct) : null;
   }
 
-  private toInfo(p: any, canPush: boolean): ScmRepoInfo {
+  private toInfo(p: any, canPush: boolean | null): ScmRepoInfo {
     return {
       fullName: p.path_with_namespace,
       defaultBranch: p.default_branch ?? "main",
@@ -138,7 +172,8 @@ export class GitLabProvider implements ScmProvider {
 
   async getRepo(fullName: string) {
     const p = await this.json("GET", `/projects/${this.pid(fullName)}`, { what: `reading project ${fullName}` });
-    return this.toInfo(p, (await this.accessLevel(p)) >= DEVELOPER);
+    const level = await this.accessLevel(p);
+    return this.toInfo(p, level === null ? null : level >= DEVELOPER);
   }
 
   async listRepositories() {
@@ -166,7 +201,11 @@ export class GitLabProvider implements ScmProvider {
   }
 
   async downloadTarball(fullName: string, sha: string) {
-    const res = await this.raw("GET", `/projects/${this.pid(fullName)}/repository/archive.tar.gz`, { query: { sha }, what: "downloading repository archive" });
+    const res = await this.raw("GET", `/projects/${this.pid(fullName)}/repository/archive.tar.gz`, {
+      query: { sha },
+      what: "downloading repository archive",
+      accept: "application/gzip, application/x-gzip, application/octet-stream, */*",
+    });
     return Buffer.from(await res!.arrayBuffer());
   }
 
@@ -185,6 +224,7 @@ export class GitLabProvider implements ScmProvider {
       query: { ref: sha },
       what: `reading ${filePath}`,
       allow404: true,
+      accept: "text/plain, application/octet-stream, */*",
     });
     return res ? await res.text() : null;
   }
@@ -226,6 +266,53 @@ export class GitLabProvider implements ScmProvider {
       await this.raw("DELETE", `/projects/${pid}/repository/branches/${encodeURIComponent(opts.branch)}`, { what: "cleaning up", allow404: true }).catch(() => null);
       throw err;
     }
+  }
+
+  async commitToBranch(fullName: string, opts: { branch: string; expectedHeadSha: string; message: string; changes: CommitFileChange[] }) {
+    const pid = this.pid(fullName);
+    if ((await this.branchHead(fullName, opts.branch)) !== opts.expectedHeadSha) throw branchMoved(fullName, opts.branch);
+    const actions = opts.changes.map((c) =>
+      c.action === "delete"
+        ? { action: "delete", file_path: c.path }
+        : {
+            action: c.action,
+            file_path: c.path,
+            content: (c.content ?? Buffer.alloc(0)).toString("base64"),
+            encoding: "base64",
+            ...(c.executable ? { execute_filemode: true } : {}),
+          },
+    );
+    const commit = await this.json("POST", `/projects/${pid}/repository/commits`, {
+      body: { branch: opts.branch, commit_message: opts.message, actions },
+      what: `pushing to ${opts.branch}`,
+    });
+    return { commitSha: commit.id as string };
+  }
+
+  private toMr(m: any): PullRequestInfo {
+    return { url: m.web_url, number: m.iid, draft: !!(m.draft ?? m.work_in_progress) };
+  }
+
+  async findPullRequest(fullName: string, branch: string) {
+    const list = await this.json<any[]>("GET", `/projects/${this.pid(fullName)}/merge_requests`, {
+      query: { source_branch: branch, state: "opened", per_page: 5 },
+      what: "looking up merge requests",
+    });
+    return list?.[0] ? this.toMr(list[0]) : null;
+  }
+
+  async createPullRequest(fullName: string, opts: { branch: string; baseBranch: string; title: string; body: string; draft: boolean }) {
+    const mr = await this.json("POST", `/projects/${this.pid(fullName)}/merge_requests`, {
+      body: {
+        source_branch: opts.branch,
+        target_branch: opts.baseBranch,
+        title: opts.draft && !/^draft:/i.test(opts.title) ? `Draft: ${opts.title}` : opts.title,
+        description: opts.body,
+        remove_source_branch: true,
+      },
+      what: "creating the merge request",
+    });
+    return this.toMr(mr);
   }
 
   treeUrl(webUrl: string, ref: string, path?: string) {

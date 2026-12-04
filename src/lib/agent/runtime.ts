@@ -1,25 +1,22 @@
 import "server-only";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { Agent, type AgentMessage } from "@mariozechner/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage } from "@mariozechner/pi-ai";
 import { db } from "@/lib/db";
 import { errorMessage } from "@/lib/errors";
 import { JiraClient, ticketToPromptText } from "@/lib/jira/client";
-import { ensureRepoSnapshot, isScmKind, requireBranchHead, scmFor, SCM_LABEL } from "@/lib/scm";
+import { ensureRepoSnapshot, isScmKind, parseRepoKey, repoKeyOf, requireBranchHead, sameRepo, scmFor, SCM_LABEL } from "@/lib/scm";
 import { RepoWorkspace } from "@/lib/repo/workspace";
 import { getArtifactInstructions, materializeSandbox, validateInSandbox, type ValidationResult } from "@/lib/openspec/cli";
-import { getLlmConfig } from "@/lib/settings";
 import { getProject } from "@/lib/projects";
-import { listArtifacts, runChanges } from "@/lib/specs/artifacts";
+import { artifactRepoKeys, listArtifacts, runChanges } from "@/lib/specs/artifacts";
+import { changeRepoKey, ensureChangeRepo, listChangeRepos, pruneChangeRepos } from "@/lib/specs/repos";
 import { runRegistry, type RunEvent } from "./events";
-import { apiKeyFor, applyProviderEnvironment, resolveModel } from "./model";
-import { createTools, formatValidation, type ToolRepo } from "./tools";
+import { getAgentEngine, type AgentSession } from "./engines";
+import { createTools, formatChangeValidation, type ChangeValidation, type RepoValidation, type ToolRepo } from "./tools";
 import { buildFixValidationPrompt, buildGeneratePrompt, buildRefinePrompt, buildSystemPrompt, type PromptRepoContext } from "./prompts";
 
 const MAX_TURNS = Number(process.env.SPECHUB_AGENT_MAX_TURNS ?? 80);
 const MAX_FIX_ATTEMPTS = 2;
-const MAX_CONTEXT_TOOL_CHARS = 350_000;
 
 export interface RunParams {
   specChangeId: string;
@@ -47,13 +44,47 @@ const CONVENTION_FILES = [
   "Cargo.toml",
 ];
 
+/** Combines per-repository validation results into one (issues are prefixed with the repository in multi-repository changes). */
+export function combineValidation(repos: RepoValidation[]): ValidationResult {
+  const multi = repos.length > 1;
+  return {
+    valid: repos.length > 0 && repos.every((r) => r.result.valid),
+    ranAt: new Date().toISOString(),
+    issues: repos.flatMap((r) => r.result.issues.map((i) => (multi ? { ...i, path: i.path ? `${r.name}: ${i.path}` : r.name } : i))),
+  };
+}
+
+/** Validates the change in every repository that has artifacts and stores the per-repository results. */
+export async function validateChangeRepos(
+  change: { id: string; changeId: string },
+  repos: { key: string; name: string; repoDir: string | null }[],
+): Promise<ChangeValidation> {
+  const keys = new Set(await artifactRepoKeys(change.id));
+  const results: RepoValidation[] = [];
+  for (const r of repos) {
+    if (!keys.has(r.key)) continue;
+    const artifacts = await listArtifacts(change.id, r.key);
+    const sb = await materializeSandbox({ specChangeId: change.id, repoKey: r.key, changeId: change.changeId, artifacts, repoDir: r.repoDir });
+    const result = await validateInSandbox(sb, change.changeId);
+    results.push({ key: r.key, name: r.name, result });
+    const ref = parseRepoKey(r.key);
+    if (ref) {
+      await db.changeRepo.updateMany({
+        where: { specChangeId: change.id, provider: ref.provider, fullName: ref.fullName },
+        data: { validationJson: JSON.stringify(result), valid: result.valid },
+      });
+    }
+  }
+  return { valid: results.length > 0 && results.every((r) => r.result.valid), repos: results };
+}
+
 /** Executes one agent run in the background. Never throws – all outcomes are persisted. */
 export async function executeRun(p: RunParams): Promise<void> {
   const emit = (e: RunEvent) => runRegistry.emit(p.specChangeId, e);
   const status = (message: string) => emit({ type: "status", message, at: new Date().toISOString() });
   emit({ type: "run_start", runId: p.runId, kind: p.kind, at: new Date().toISOString() });
 
-  let turnLimitHit = false;
+  let session: AgentSession | undefined;
   try {
     const change = await db.specChange.findUniqueOrThrow({ where: { id: p.specChangeId } });
 
@@ -62,57 +93,67 @@ export async function executeRun(p: RunParams): Promise<void> {
     const ticket = await jira.getIssue(change.issueKey);
 
     const provider = isScmKind(change.repoProvider) ? change.repoProvider : "github";
-    status(`Preparing ${SCM_LABEL[provider]} snapshot of ${change.repository}@${change.baseBranch}`);
-    const scm = await scmFor(provider);
-    let sha = change.baseCommitSha;
-    if (p.kind === "GENERATE" || !sha) {
-      sha = await requireBranchHead(scm, change.repository, change.baseBranch);
-      await db.specChange.update({ where: { id: change.id }, data: { baseCommitSha: sha } });
-    }
-    const repoDir = await ensureRepoSnapshot(scm, change.repository, sha);
-    const repos: ToolRepo[] = [{ name: change.repository, workspace: new RepoWorkspace(repoDir), target: true }];
-    const repoContexts: PromptRepoContext[] = [];
-
-    // Further repositories of the project are read-only context (e.g. frontend + backend).
+    const primaryRef = { provider, fullName: change.repository };
     const project = await getProject(change.projectId);
-    for (const r of project.repositories.filter((x) => !(x.provider === provider && x.fullName.toLowerCase() === change.repository.toLowerCase()))) {
+    // Repositories of the project (the primary one first – also when it was removed from the project meanwhile).
+    const projectRepos = [
+      project.repositories.find((r) => sameRepo(r, primaryRef)) ?? { provider, fullName: change.repository, baseBranch: change.baseBranch },
+      ...project.repositories.filter((r) => !sameRepo(r, primaryRef)),
+    ];
+    const existingRows = await listChangeRepos(change.id);
+    const specKeys = new Set(await artifactRepoKeys(change.id));
+    const auto = change.repoScope === "auto";
+
+    const repos: ToolRepo[] = [];
+    const repoContexts: PromptRepoContext[] = [];
+    for (const [i, r] of projectRepos.entries()) {
+      const isPrimary = i === 0;
+      const key = repoKeyOf(r);
+      const row = existingRows.find((x) => changeRepoKey(x) === key);
       try {
-        status(`Preparing context repository ${r.fullName}@${r.baseBranch} (${SCM_LABEL[r.provider]})`);
-        const ctxScm = await scmFor(r.provider);
-        const head = await requireBranchHead(ctxScm, r.fullName, r.baseBranch);
-        const ws = new RepoWorkspace(await ensureRepoSnapshot(ctxScm, r.fullName, head));
-        repos.push({ name: r.fullName, workspace: ws, target: false });
-        repoContexts.push(await collectRepoContext(ws, r.fullName, r.baseBranch, head, false));
+        status(`Preparing ${SCM_LABEL[r.provider]} snapshot of ${r.fullName}@${r.baseBranch}${isPrimary ? "" : " (context)"}`);
+        const scm = await scmFor(r.provider);
+        // Refinements keep the commit the specs were written against; new generations start from the current head.
+        const sha = p.kind === "REFINE" && row?.baseCommitSha ? row.baseCommitSha : await requireBranchHead(scm, r.fullName, r.baseBranch);
+        const ws = new RepoWorkspace(await ensureRepoSnapshot(scm, r.fullName, sha));
+        const writable = auto || isPrimary || specKeys.has(key);
+        repos.push({ name: r.fullName, key, provider: r.provider, baseBranch: r.baseBranch, sha, workspace: ws, writable, primary: isPrimary });
+        if (isPrimary || specKeys.has(key) || (p.kind === "GENERATE" && row)) {
+          await ensureChangeRepo(change.id, { provider: r.provider, fullName: r.fullName, baseBranch: r.baseBranch, baseCommitSha: sha });
+        }
+        repoContexts.push(await collectRepoContext(ws, r.fullName, r.baseBranch, sha, isPrimary ? "primary" : writable ? "writable" : "context"));
       } catch (err) {
-        status(`Skipping context repository ${r.fullName}: ${errorMessage(err)}`);
+        if (isPrimary) throw err;
+        status(`Skipping repository ${r.fullName}: ${errorMessage(err)}`);
       }
     }
+    const primary = repos[0];
+    if (p.kind === "GENERATE") await db.specChange.update({ where: { id: change.id }, data: { baseCommitSha: primary.sha } });
 
     status("Loading OpenSpec instructions");
     const initialArtifacts = await listArtifacts(change.id);
-    const sandbox = await materializeSandbox({ specChangeId: change.id, changeId: change.changeId, artifacts: initialArtifacts, repoDir });
+    const sandbox = await materializeSandbox({
+      specChangeId: change.id,
+      repoKey: primary.key,
+      changeId: change.changeId,
+      artifacts: initialArtifacts.filter((a) => a.repoKey === primary.key),
+      repoDir: primary.workspace.root,
+    });
     const instructions = await getArtifactInstructions(sandbox, change.changeId);
     const configText = await fs.readFile(path.join(sandbox, "openspec", "config.yaml"), "utf8").catch(() => "");
     const schemaName = configText.match(/^schema:\s*(\S+)/m)?.[1] ?? "spec-driven";
-    repoContexts.unshift(await collectRepoContext(repos[0].workspace, change.repository, change.baseBranch, sha, true));
 
-    const validate = async (): Promise<ValidationResult> => {
-      const artifacts = await listArtifacts(change.id);
-      const sb = await materializeSandbox({ specChangeId: change.id, changeId: change.changeId, artifacts, repoDir });
-      const v = await validateInSandbox(sb, change.changeId);
+    const validate = async (): Promise<ChangeValidation> => {
+      const v = await validateChangeRepos(change, repos.map((r) => ({ key: r.key, name: r.name, repoDir: r.workspace.root })));
+      const combined = combineValidation(v.repos);
       emit({
         type: "validation",
         valid: v.valid,
-        errors: v.issues.filter((i) => i.level === "ERROR").length,
-        warnings: v.issues.filter((i) => i.level === "WARNING").length,
+        errors: combined.issues.filter((i) => i.level === "ERROR").length,
+        warnings: combined.issues.filter((i) => i.level === "WARNING").length,
       });
       return v;
     };
-
-    const llm = await getLlmConfig();
-    const model = resolveModel(llm);
-    applyProviderEnvironment(llm);
-    await db.agentRun.update({ where: { id: p.runId }, data: { model: `${model.provider}/${model.id}` } });
 
     const tools = createTools({
       specChangeId: change.id,
@@ -122,103 +163,83 @@ export async function executeRun(p: RunParams): Promise<void> {
       jira,
       repos,
       validate,
-      onFile: (filePath, action) => emit({ type: "file", path: filePath, action }),
-    });
-
-    const agent = new Agent({
-      initialState: {
-        systemPrompt: buildSystemPrompt({ changeId: change.changeId, instructions, schemaName, multiRepo: repos.length > 1 }),
-        model,
-        thinkingLevel: (model.reasoning ? llm.thinkingLevel : "off") as never,
-        tools,
+      onFile: (repo, filePath, action) => {
+        emit({ type: "file", path: repos.filter((r) => r.writable).length > 1 ? `${repo.name}: ${filePath}` : filePath, action });
+        if (!repo.primary) void ensureChangeRepo(change.id, { provider: repo.provider, fullName: repo.name, baseBranch: repo.baseBranch, baseCommitSha: repo.sha });
       },
-      getApiKey: () => apiKeyFor(llm),
-      transformContext: async (messages) => pruneToolResults(messages),
-      toolExecution: "parallel",
-      sessionId: p.runId,
     });
 
-    let turns = 0;
-    agent.subscribe((event) => {
-      switch (event.type) {
-        case "message_update": {
-          const ev = event.assistantMessageEvent;
-          if (ev.type === "text_delta") emit({ type: "text", delta: ev.delta });
-          else if (ev.type === "thinking_delta") emit({ type: "thinking" });
-          break;
-        }
-        case "message_end":
-          if (event.message.role === "assistant" && (event.message as AssistantMessage).content.some((c) => c.type === "text")) {
-            emit({ type: "text", delta: "\n\n" });
-          }
-          break;
-        case "tool_execution_start":
-          emit({ type: "tool_start", id: event.toolCallId, name: event.toolName, args: summarizeArgs(event.toolName, event.args), at: new Date().toISOString() });
-          break;
-        case "tool_execution_end":
-          emit({ type: "tool_end", id: event.toolCallId, name: event.toolName, isError: event.isError, summary: summarizeResult(event.result) });
-          break;
-        case "turn_end":
-          turns++;
-          if (turns >= MAX_TURNS) {
-            turnLimitHit = true;
-            agent.abort();
-          }
-          break;
-      }
+    const engine = await getAgentEngine();
+    status(`Starting ${engine.label}`);
+    const writableNames = repos.filter((r) => r.writable).map((r) => r.name);
+    const agent = await engine.createSession({
+      runId: p.runId,
+      systemPrompt: buildSystemPrompt({ changeId: change.changeId, instructions, schemaName, multiRepo: repos.length > 1, writableRepos: writableNames, primaryRepo: primary.name }),
+      tools,
+      maxTurns: MAX_TURNS,
+      emit,
     });
+    session = agent;
+    await db.agentRun.update({ where: { id: p.runId }, data: { model: agent.model } });
+
     const onAbort = () => agent.abort();
     p.signal.addEventListener("abort", onAbort);
+    const promptAgent = async (text: string) => {
+      await agent.prompt(text);
+      if (p.signal.aborted) throw new Error("Cancelled by user.");
+    };
 
     const ticketText = ticketToPromptText(ticket);
+    const keyName = (key: string) => repos.find((r) => r.key === key)?.name ?? key;
+    const promptArtifacts = initialArtifacts.map((a) => ({ filePath: writableNames.length > 1 ? `[${keyName(a.repoKey)}] ${a.filePath}` : a.filePath, content: a.content }));
     const prompt =
       p.kind === "GENERATE"
-        ? buildGeneratePrompt({ changeId: change.changeId, ticketText, repos: repoContexts, existingDraft: initialArtifacts })
-        : buildRefinePrompt({ changeId: change.changeId, instruction: p.instruction ?? "", ticketText, repos: repoContexts, artifacts: initialArtifacts });
+        ? buildGeneratePrompt({ changeId: change.changeId, ticketText, repos: repoContexts, existingDraft: promptArtifacts, writableRepos: writableNames })
+        : buildRefinePrompt({ changeId: change.changeId, instruction: p.instruction ?? "", ticketText, repos: repoContexts, artifacts: promptArtifacts });
 
-    status(`Agent started (${model.provider}/${model.id})`);
-    await agent.prompt(prompt);
-    assertRunOk(agent, p.signal, turnLimitHit);
+    status(`Agent started (${engine.id}: ${agent.model})`);
+    await promptAgent(prompt);
 
     status("Validating with OpenSpec CLI");
     let validation = await validate();
     for (let attempt = 0; !validation.valid && attempt < MAX_FIX_ATTEMPTS; attempt++) {
       status(`Validation failed – asking the agent to fix it (attempt ${attempt + 1}/${MAX_FIX_ATTEMPTS})`);
-      await agent.prompt(buildFixValidationPrompt(formatValidation(validation)));
-      assertRunOk(agent, p.signal, turnLimitHit);
+      await promptAgent(buildFixValidationPrompt(formatChangeValidation(validation)));
       validation = await validate();
     }
     p.signal.removeEventListener("abort", onAbort);
 
-    const summary = lastAssistantText(agent.state.messages);
-    const changes = await runChanges(change.id, p.runId);
+    const summary = agent.lastText();
+    const changes = await namedRunChanges(change.id, p.runId, keyName);
     const remaining = await listArtifacts(change.id);
     if (!remaining.length) throw new Error("The agent finished without writing any artifacts.");
+    await pruneChangeRepos(change.id);
+    const combined = combineValidation(validation.repos);
 
     await db.agentRun.update({
       where: { id: p.runId },
-      data: { status: "SUCCEEDED", summary, changesJson: JSON.stringify(changes), finishedAt: new Date() },
+      data: { status: "SUCCEEDED", summary, changesJson: JSON.stringify(changes), finishedAt: new Date(), costUsd: agent.costUsd?.() ?? null },
     });
     await db.specChange.update({
       where: { id: change.id },
       data: {
         status: "DRAFT",
-        error: validation.valid ? null : "OpenSpec validation still reports errors – refine the specs or fix them manually.",
-        validationJson: JSON.stringify(validation),
-        valid: validation.valid,
+        error: combined.valid ? null : "OpenSpec validation still reports errors – refine the specs or fix them manually.",
+        validationJson: JSON.stringify(combined),
+        valid: combined.valid,
         ...(changes.length ? { lastRunId: p.runId } : {}),
       },
     });
     emit({ type: "done", status: "SUCCEEDED", at: new Date().toISOString() });
   } catch (err) {
-    const cancelled = p.signal.aborted && !turnLimitHit;
+    const cancelled = p.signal.aborted;
     const message = cancelled ? "Cancelled by user." : errorMessage(err);
     try {
-      const changes = await runChanges(p.specChangeId, p.runId);
+      const changes = await namedRunChanges(p.specChangeId, p.runId, (k) => parseRepoKey(k)?.fullName ?? k);
       const remaining = await listArtifacts(p.specChangeId);
       await db.agentRun.update({
         where: { id: p.runId },
-        data: { status: cancelled ? "CANCELLED" : "FAILED", error: message, changesJson: JSON.stringify(changes), finishedAt: new Date() },
+        data: { status: cancelled ? "CANCELLED" : "FAILED", error: message, changesJson: JSON.stringify(changes), finishedAt: new Date(), costUsd: session?.costUsd?.() ?? null },
       });
       const change = await db.specChange.findUnique({ where: { id: p.specChangeId } });
       if (change) {
@@ -236,76 +257,19 @@ export async function executeRun(p: RunParams): Promise<void> {
       console.error("[spechub] failed to persist run failure", persistErr);
     }
     emit({ type: "done", status: cancelled ? "CANCELLED" : "FAILED", error: message, at: new Date().toISOString() });
+  } finally {
+    await session?.close().catch((err) => console.error("[spechub] failed to close agent session", err));
   }
 }
 
-function assertRunOk(agent: Agent, signal: AbortSignal, turnLimitHit: boolean) {
-  if (turnLimitHit) throw new Error(`Agent exceeded the maximum of ${MAX_TURNS} turns.`);
-  if (signal.aborted) throw new Error("Cancelled by user.");
-  const last = [...agent.state.messages].reverse().find((m) => m.role === "assistant") as AssistantMessage | undefined;
-  if (agent.state.errorMessage) throw new Error(`LLM error: ${agent.state.errorMessage}`);
-  if (last?.stopReason === "error") throw new Error(`LLM error: ${last.errorMessage ?? "unknown error"}`);
-  if (last?.stopReason === "aborted") throw new Error("Agent run was aborted.");
+/** Run changes with the repository name (for the run log). */
+async function namedRunChanges(specChangeId: string, runId: string, nameOf: (key: string) => string) {
+  const changes = await runChanges(specChangeId, runId);
+  const multi = new Set(changes.map((c) => c.repoKey)).size > 1 || (await artifactRepoKeys(specChangeId)).length > 1;
+  return changes.map((c) => ({ path: c.path, action: c.action, ...(multi ? { repository: nameOf(c.repoKey) } : {}) }));
 }
 
-function lastAssistantText(messages: AgentMessage[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.role !== "assistant") continue;
-    const t = (m as AssistantMessage).content
-      .filter((c) => c.type === "text")
-      .map((c) => (c as { text: string }).text)
-      .join("\n")
-      .trim();
-    if (t) return t;
-  }
-  return "";
-}
-
-function summarizeArgs(name: string, args: Record<string, unknown> | undefined): string {
-  if (!args) return "";
-  if (name === "write_spec") return String(args.path ?? "");
-  const s = Object.entries(args)
-    .filter(([, v]) => v !== undefined && v !== "")
-    .map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`)
-    .join(" ");
-  return s.length > 160 ? s.slice(0, 157) + "…" : s;
-}
-
-function summarizeResult(result: unknown): string {
-  const r = result as { content?: { type: string; text?: string }[] } | undefined;
-  const t = r?.content?.find((c) => c.type === "text")?.text ?? "";
-  const firstLine = t.split("\n")[0] ?? "";
-  const lines = t.split("\n").length;
-  return (firstLine.length > 140 ? firstLine.slice(0, 137) + "…" : firstLine) + (lines > 1 ? ` (+${lines - 1} lines)` : "");
-}
-
-/** Keeps the context bounded: older tool results are truncated once the total gets large. */
-function pruneToolResults(messages: AgentMessage[]): AgentMessage[] {
-  let total = 0;
-  for (const m of messages) if (m.role === "toolResult") total += toolResultLength(m as ToolResultMessage);
-  if (total <= MAX_CONTEXT_TOOL_CHARS) return messages;
-  const out = [...messages];
-  // Truncate from the oldest, keep the last 12 tool results intact.
-  const toolIdx = out.map((m, i) => (m.role === "toolResult" ? i : -1)).filter((i) => i >= 0);
-  for (const i of toolIdx.slice(0, Math.max(0, toolIdx.length - 12))) {
-    if (total <= MAX_CONTEXT_TOOL_CHARS) break;
-    const m = out[i] as ToolResultMessage;
-    const len = toolResultLength(m);
-    if (len < 1500) continue;
-    const firstText = m.content.find((c) => c.type === "text") as { text: string } | undefined;
-    const kept = (firstText?.text ?? "").slice(0, 1000);
-    out[i] = { ...m, content: [{ type: "text", text: `${kept}\n… [truncated to save context – call the tool again if needed]` }] };
-    total -= len - kept.length;
-  }
-  return out;
-}
-
-function toolResultLength(m: ToolResultMessage): number {
-  return m.content.reduce((n, c) => n + (c.type === "text" ? c.text.length : 1000), 0);
-}
-
-async function collectRepoContext(repo: RepoWorkspace, repository: string, baseBranch: string, sha: string, target: boolean): Promise<PromptRepoContext> {
+async function collectRepoContext(repo: RepoWorkspace, repository: string, baseBranch: string, sha: string, role: PromptRepoContext["role"]): Promise<PromptRepoContext> {
   const top = await repo.list(".", 1, 200);
   const conventionFiles: string[] = [];
   for (const f of CONVENTION_FILES) if (await repo.exists(f)) conventionFiles.push(f);
@@ -323,5 +287,5 @@ async function collectRepoContext(repo: RepoWorkspace, repository: string, baseB
       break;
     }
   }
-  return { repository, target, baseBranch, commitSha: sha, topLevel: top.entries, conventionFiles, existingCapabilities, openspecConfig };
+  return { repository, role, baseBranch, commitSha: sha, topLevel: top.entries, conventionFiles, existingCapabilities, openspecConfig };
 }

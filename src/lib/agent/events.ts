@@ -2,7 +2,7 @@ import "server-only";
 
 /** Events streamed to the browser via SSE while an agent run is active. */
 export type RunEvent =
-  | { type: "run_start"; runId: string; kind: "GENERATE" | "REFINE"; at: string }
+  | { type: "run_start"; runId: string; kind: "GENERATE" | "REFINE" | "IMPLEMENT"; at: string }
   | { type: "status"; message: string; at: string }
   | { type: "text"; delta: string }
   | { type: "thinking" }
@@ -10,6 +10,20 @@ export type RunEvent =
   | { type: "tool_end"; id: string; name: string; isError: boolean; summary: string }
   | { type: "file"; path: string; action: "added" | "modified" | "deleted" }
   | { type: "validation"; valid: boolean; errors: number; warnings: number }
+  | {
+      type: "check";
+      id: string;
+      repository: string;
+      name: string;
+      command: string;
+      /** setup = dependency installation · baseline = before the change · gate = SpecHub's verification */
+      stage: "setup" | "baseline" | "gate" | "agent";
+      phase: "start" | "end";
+      ok?: boolean;
+      exitCode?: number | null;
+      durationMs?: number;
+      at: string;
+    }
   | { type: "done"; status: "SUCCEEDED" | "FAILED" | "CANCELLED"; error?: string; at: string };
 
 type Listener = (e: RunEvent) => void;

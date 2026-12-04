@@ -53,7 +53,7 @@ export function Workspace() {
   });
   const changes = useSWR<{ changes: ChangeSummary[] }>(base ? `${base}/changes` : null, fetcher, {
     revalidateOnFocus: false,
-    refreshInterval: (d) => (d?.changes.some((c) => c.status === "GENERATING") ? 5000 : 0),
+    refreshInterval: (d) => (d?.changes.some((c) => c.status === "GENERATING" || c.implStatus === "RUNNING") ? 5000 : 0),
   });
 
   const navigate = useCallback(

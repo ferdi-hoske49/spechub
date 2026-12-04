@@ -6,10 +6,13 @@
  *   GitHub (REST subset for Octokit) http://localhost:4011
  *   LLM   (OpenAI-compatible, scripted spec agent) http://localhost:4012/v1
  *   GitLab (REST v4 subset)          http://localhost:4013 (project acme/platform/shop-api)
+ *   Claude (Anthropic Messages API, scripted coding agent for the implementation stage) http://localhost:4014
  *
  * Usage: node scripts/mock-services.mjs
  * Settings: Jira URL http://localhost:4010 (any e-mail/token; DEV-142 and DEV-150 are assigned to the current user), GitHub API URL http://localhost:4011 (any token),
  * project repositories acme/shop (+ optional acme/shop-web as second repository), provider "openai-compatible", base URL http://localhost:4012/v1, model "mock-spec-agent", API key "x".
+ * Implementation stage: Claude authentication "API key" with any key, Claude base URL http://localhost:4014; set the repositories'
+ * check commands to e.g. "test: node --test" and the setup command to "true" (the mock repositories have no real dependencies).
  */
 import http from "node:http";
 import crypto from "node:crypto";
@@ -22,6 +25,7 @@ const JIRA_PORT = Number(process.env.MOCK_JIRA_PORT ?? 4010);
 const GH_PORT = Number(process.env.MOCK_GITHUB_PORT ?? 4011);
 const LLM_PORT = Number(process.env.MOCK_LLM_PORT ?? 4012);
 const GL_PORT = Number(process.env.MOCK_GITLAB_PORT ?? 4013);
+const CLAUDE_PORT = Number(process.env.MOCK_CLAUDE_PORT ?? 4014);
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -199,6 +203,7 @@ const ghState = {
   commits: new Map(), // sha -> { tree, parents, message }
 };
 const repoRefs = new Map(); // repo name -> Map("heads/main" -> sha)
+const ghPulls = [];
 function makeTree(files) {
   const entries = Object.entries(files).map(([p, content]) => {
     const sha = sha1("blob" + content);
@@ -292,6 +297,13 @@ const github = http.createServer(async (req, res) => {
     if (!ghState.trees.has(treeSha)) return send(res, 404, { message: "Not Found" });
     return send(res, 200, { sha: treeSha, tree: url.searchParams.get("recursive") ? recursiveTree(treeSha) : ghState.trees.get(treeSha), truncated: false });
   }
+  if (rest === "/git/blobs" && method === "POST") {
+    const b = await readBody(req);
+    const content = b.encoding === "base64" ? Buffer.from(b.content, "base64").toString("utf8") : String(b.content);
+    const sha = sha1("blob" + content);
+    ghState.blobs.set(sha, content);
+    return send(res, 201, { sha });
+  }
   m = rest.match(/^\/git\/blobs\/([0-9a-f]+)$/);
   if (m) {
     const content = ghState.blobs.get(m[1]);
@@ -305,7 +317,11 @@ const github = http.createServer(async (req, res) => {
   if (rest === "/git/trees" && method === "POST") {
     const b = await readBody(req);
     const files = b.base_tree ? filesOfTree(b.base_tree) : {};
-    for (const e of b.tree ?? []) files[e.path] = e.content;
+    for (const e of b.tree ?? []) {
+      if (e.sha === null) delete files[e.path];
+      else if (e.sha) files[e.path] = ghState.blobs.get(e.sha);
+      else files[e.path] = e.content;
+    }
     return send(res, 201, { sha: makeTree(files) });
   }
   if (rest === "/git/commits" && method === "POST") {
@@ -322,6 +338,41 @@ const github = http.createServer(async (req, res) => {
     refs.set(ref, b.sha);
     console.log(`[github] ${repoName}: created ${ref} -> ${b.sha.slice(0, 7)} (${Object.keys(filesOfTree(ghState.commits.get(b.sha).tree)).filter((f) => f.startsWith("openspec/changes")).join(", ")})`);
     return send(res, 201, { ref: `refs/${ref}`, object: { sha: b.sha } });
+  }
+  m = rest.match(/^\/git\/refs\/(.+)$/);
+  if (m && method === "PATCH") {
+    const b = await readBody(req);
+    const ref = m[1];
+    const current = refs.get(ref);
+    if (!current) return send(res, 422, { message: "Reference does not exist" });
+    // fast-forward check (force=false): the current head must be an ancestor of the new commit
+    let ff = false;
+    for (let c = b.sha, guard = 0; c && guard < 10_000; guard++) {
+      if (c === current) {
+        ff = true;
+        break;
+      }
+      c = ghState.commits.get(c)?.parents?.[0];
+    }
+    if (!ff && !b.force) return send(res, 422, { message: "Update is not a fast forward" });
+    refs.set(ref, b.sha);
+    console.log(`[github] ${repoName}: ${ref} -> ${b.sha.slice(0, 7)} (${String(ghState.commits.get(b.sha)?.message ?? "").split("\n")[0]})`);
+    return send(res, 200, { ref: `refs/${ref}`, object: { sha: b.sha } });
+  }
+  if (rest === "/pulls" && method === "GET") {
+    const head = url.searchParams.get("head") ?? "";
+    const branch = head.includes(":") ? head.slice(head.indexOf(":") + 1) : head;
+    return send(res, 200, ghPulls.filter((p) => p.repo === repoName && (!branch || p.head.ref === branch) && p.state === "open"));
+  }
+  if (rest === "/pulls" && method === "POST") {
+    const b = await readBody(req);
+    if (!refs.has(`heads/${b.head}`)) return send(res, 422, { message: "Validation Failed", errors: [{ field: "head", code: "invalid" }] });
+    if (ghPulls.some((p) => p.repo === repoName && p.head.ref === b.head && p.state === "open")) return send(res, 422, { message: "A pull request already exists" });
+    const number = ghPulls.length + 1;
+    const pr = { repo: repoName, number, state: "open", draft: !!b.draft, title: b.title, body: b.body, head: { ref: b.head }, base: { ref: b.base }, html_url: `http://localhost:${GH_PORT}/${OWNER}/${repoName}/pull/${number}` };
+    ghPulls.push(pr);
+    console.log(`[github] ${repoName}: opened ${b.draft ? "draft " : ""}PR #${number} ${b.head} -> ${b.base}: ${b.title}`);
+    return send(res, 201, pr);
   }
   m = rest.match(/^\/contents\/(.+)$/);
   if (m) {
@@ -374,8 +425,12 @@ const gitlab = http.createServer(async (req, res) => {
   const raw = url.pathname; // keep %2F-encoded ids / file paths intact
   const method = req.method;
   if (!req.headers["private-token"]) return send(res, 401, { message: "401 Unauthorized" });
-  if (raw === "/api/v4/user") return send(res, 200, { id: 7, username: "mock-gitlab-user" });
-  if (raw === "/api/v4/projects" && method === "GET") return send(res, 200, [glProjectJson()]);
+  // Tokens starting with "fg-" behave like a fine-grained token with project permissions only (no "User" permissions).
+  const noUserPerms = String(req.headers["private-token"]).startsWith("fg-");
+  const denyUser = (perm) => send(res, 403, { message: `403 Forbidden - Access denied: This operation requires a fine-grained personal access token with the following user permissions: [${perm}].` });
+  if (raw === "/api/v4/user") return noUserPerms ? denyUser("User: Read") : send(res, 200, { id: 7, username: "mock-gitlab-user" });
+  if (raw === "/api/v4/personal_access_tokens/self") return noUserPerms ? denyUser("Personal Access Token: Read") : send(res, 200, { id: 1, name: "mock", user_id: 7 });
+  if (raw === "/api/v4/projects" && method === "GET") return noUserPerms ? denyUser("Project: Read") : send(res, 200, [glProjectJson()]);
   const m0 = raw.match(/^\/api\/v4\/projects\/([^/]+)(\/.*)?$/);
   if (!m0) return send(res, 404, { message: "404 Not Found" });
   const id = decodeURIComponent(m0[1]);
@@ -411,6 +466,8 @@ const gitlab = http.createServer(async (req, res) => {
     return glRefs.has(name) ? send(res, 200, glBranchJson(name)) : send(res, 404, { message: "404 Branch Not Found" });
   }
   const commitOf = (ref) => ghState.commits.get(ref) ?? ghState.commits.get(glRefs.get(ref));
+  // Like real GitLab instances: archive downloads with browser fetch metadata (Sec-Fetch-Mode, sent by Node's fetch) → 406.
+  if (rest === "/repository/archive.tar.gz" && req.headers["sec-fetch-mode"]) return send(res, 406, { message: "406 Not Acceptable" });
   if (rest === "/repository/archive.tar.gz") {
     const ref = url.searchParams.get("sha");
     const sha = ghState.commits.has(ref) ? ref : glRefs.get(ref);
@@ -440,8 +497,10 @@ const gitlab = http.createServer(async (req, res) => {
     const files = filesOfTree(ghState.commits.get(head).tree);
     for (const a of b.actions ?? []) {
       if (a.action === "create" && files[a.file_path] !== undefined) return send(res, 400, { message: `A file with this name already exists: ${a.file_path}` });
-      if (a.action === "update" && files[a.file_path] === undefined) return send(res, 400, { message: `A file with this name doesn't exist: ${a.file_path}` });
-      files[a.file_path] = a.content;
+      if ((a.action === "update" || a.action === "delete") && files[a.file_path] === undefined) return send(res, 400, { message: `A file with this name doesn't exist: ${a.file_path}` });
+      if (a.action === "delete") delete files[a.file_path];
+      else if (a.action === "chmod") continue;
+      else files[a.file_path] = a.encoding === "base64" ? Buffer.from(a.content ?? "", "base64").toString("utf8") : a.content;
     }
     const sha = sha1("glcommit" + b.commit_message + Date.now());
     ghState.commits.set(sha, { tree: makeTree(files), parents: [head], message: b.commit_message });
@@ -449,8 +508,24 @@ const gitlab = http.createServer(async (req, res) => {
     console.log(`[gitlab] ${GL_PROJECT.path}: commit ${sha.slice(0, 7)} on ${b.branch} (${(b.actions ?? []).map((a) => `${a.action} ${a.file_path}`).join(", ")})`);
     return send(res, 201, { id: sha, short_id: sha.slice(0, 8) });
   }
+  if (rest === "/merge_requests" && method === "GET") {
+    const src = url.searchParams.get("source_branch");
+    const state = url.searchParams.get("state");
+    return send(res, 200, glMrs.filter((x) => (!src || x.source_branch === src) && (!state || x.state === state)));
+  }
+  if (rest === "/merge_requests" && method === "POST") {
+    const b = await readBody(req);
+    if (!glRefs.has(b.source_branch)) return send(res, 400, { message: ["Source branch does not exist"] });
+    if (glMrs.some((x) => x.source_branch === b.source_branch && x.state === "opened")) return send(res, 409, { message: ["Another open merge request already exists for this source branch"] });
+    const iid = glMrs.length + 1;
+    const mr = { iid, state: "opened", title: b.title, description: b.description, source_branch: b.source_branch, target_branch: b.target_branch, draft: /^draft:/i.test(b.title), web_url: `http://localhost:${GL_PORT}/${GL_PROJECT.path}/-/merge_requests/${iid}` };
+    glMrs.push(mr);
+    console.log(`[gitlab] ${GL_PROJECT.path}: opened MR !${iid} ${b.source_branch} -> ${b.target_branch}: ${b.title}`);
+    return send(res, 201, mr);
+  }
   send(res, 404, { message: `Mock: no route ${method} ${rest}` });
 });
+const glMrs = [];
 
 /* ------------------------------------------------------------------ */
 /* LLM – OpenAI-compatible chat completions with a scripted agent       */
@@ -489,13 +564,14 @@ function scriptedStep(messages) {
     return { text: `Updated ${spec?.[1] ?? "the spec"} and tasks.md according to the change request.` };
   }
 
+  const writableRepo = prompt.match(/<repository role="specs allowed">\nRepository: (\S+)/)?.[1];
   switch (step) {
     case 0:
       return { text: "I'll start by exploring the repository structure.", tool: { name: "list_repository_files", args: { depth: 3 } } };
     case 1: {
-      // Multi-repository projects: also look at the read-only context repository.
-      const contextRepo = prompt.match(/<repository role="context \(read-only\)">\nRepository: (\S+)/)?.[1];
-      return contextRepo ? tool("list_repository_files", { repository: contextRepo, depth: 2 }) : tool("search_repository", { query: "requireAdmin" });
+      // Multi-repository projects: also look at the second repository (read-only context or specs allowed).
+      const otherRepo = writableRepo ?? prompt.match(/<repository role="context \(read-only\)">\nRepository: (\S+)/)?.[1];
+      return otherRepo ? tool("list_repository_files", { repository: otherRepo, depth: 2 }) : tool("search_repository", { query: "requireAdmin" });
     }
     case 2:
       return tool("read_specs", { scope: "repository" });
@@ -522,12 +598,34 @@ function scriptedStep(messages) {
         content: `# Tasks\n\n## 1. Data model\n\n- [ ] 1.1 Add migration \`src/server/db/migrations/002_api_keys.sql\` (id, name, prefix, hash, created_at, revoked_at) and verify it applies on a fresh database\n- [ ] 1.2 Add repository \`src/server/db/apiKeys.ts\` with create/list/revoke and verify with \`apiKeys.test.ts\`\n\n## 2. API\n\n- [ ] 2.1 Add admin routes \`POST/GET/DELETE /api/admin/api-keys\` guarded by \`requireAdmin\` and verify with route tests\n- [ ] 2.2 Add \`requireApiKeyOrUser\` middleware and verify revoked keys return 401 in \`auth.test.ts\`\n`,
       });
     case 8:
+      if (!writableRepo) return tool("validate_specs", {});
+      // "All affected repositories": the frontend gets its own, self-contained change.
+      return tool("write_spec", {
+        repository: writableRepo,
+        path: "proposal.md",
+        content: `# Proposal\n\n## Why\n\nAdmins need a UI to manage the API keys introduced in the backend.\n\n## What Changes\n\n- New admin page "API keys" (create, list, revoke)\n\n## Capabilities\n\n### New Capabilities\n- \`api-key-admin-ui\`: admin UI for API keys\n\n### Modified Capabilities\n- None\n\n## Impact\n\n- Sibling change in the backend repository: \`POST/GET/DELETE /api/admin/api-keys\`\n- \`src/pages/admin/\`\n`,
+      });
+    case 9:
+      if (!writableRepo) break;
+      return tool("write_spec", {
+        repository: writableRepo,
+        path: "specs/api-key-admin-ui/spec.md",
+        content: `## ADDED Requirements\n\n### Requirement: Manage API keys in the admin area\nThe system SHALL let admins create, list and revoke API keys on the page /admin/api-keys.\n\n#### Scenario: Plain key shown once\n- **WHEN** an admin creates a key\n- **THEN** the plain key is shown once with a copy button\n`,
+      });
+    case 10:
+      if (!writableRepo) break;
+      return tool("write_spec", {
+        repository: writableRepo,
+        path: "tasks.md",
+        content: `# Tasks\n\n## 1. UI\n\n- [ ] 1.1 Add page \`src/pages/admin/ApiKeysPage.tsx\` with create/list/revoke and verify with a testing-library test\n`,
+      });
+    case 11:
+      if (!writableRepo) break;
       return tool("validate_specs", {});
-    default:
-      return {
-        text: `Created OpenSpec change \`${changeId}\`:\n- proposal.md, specs/api-key-management/spec.md, design.md, tasks.md\n\n**Assumption:** only admins manage keys.\n**Open question:** should keys expire?`,
-      };
   }
+  return {
+    text: `Created OpenSpec change \`${changeId}\`${writableRepo ? " in both repositories" : ""}:\n- proposal.md, specs/api-key-management/spec.md, design.md, tasks.md${writableRepo ? `\n- ${writableRepo}: proposal.md, specs/api-key-admin-ui/spec.md, tasks.md` : ""}\n\n**Assumption:** only admins manage keys.\n**Open question:** should keys expire?`,
+  };
 }
 
 function chunk(delta, finish = null) {
@@ -569,7 +667,148 @@ const llm = http.createServer(async (req, res) => {
   res.end();
 });
 
+
+/* ------------------------------------------------------------------ */
+/* Claude – Anthropic Messages API with a scripted coding agent         */
+/* (drives Claude Code / the Agent SDK in the implementation stage)     */
+/* ------------------------------------------------------------------ */
+
+const IMPL_MARKERS = /Implement the OpenSpec change|Continue implementing|<change_request>|verification gate failed|<review>/;
+
+function blocksText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+}
+
+function scriptedCoder(body) {
+  const system = Array.isArray(body.system) ? body.system.map((b) => b.text ?? "").join("\n") : String(body.system ?? "");
+  if (/SpecHub spec review/.test(system)) return scriptedReviewer(body);
+  if (!/SpecHub implementation run/.test(system)) return { text: "OK" }; // side requests (titles, summaries, …)
+  const messages = body.messages ?? [];
+  let promptIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "user" && IMPL_MARKERS.test(blocksText(messages[i].content))) {
+      promptIdx = i;
+      break;
+    }
+  }
+  const prompt = blocksText(messages[promptIdx]?.content);
+  const step = messages.slice(promptIdx + 1).filter((m) => m.role === "assistant").length;
+  const changeId = system.match(/implement the OpenSpec change `([^`]+)`/)?.[1] ?? "change";
+  const issueKey = system.match(/for Jira ticket (\S+?)\./)?.[1] ?? "DEV-0";
+  const repos = [...system.matchAll(/^- \*\*(.+?)\*\* – `(.+?)`/gm)].map((m) => ({ name: m[1], dir: m[2] }));
+  const tool = (name, input, text) => ({ text, tool: { name, input } });
+  const commit = (dir, msg) => tool("Bash", { command: `cd "${dir}" && git add -A && git commit -q -m "${msg}" && git log --oneline -1`, description: "Commit the work" });
+
+  if (/verification gate failed/.test(prompt)) return { text: "I looked at the failing checks; the failures are not caused by my change." };
+  if (/<review>/.test(prompt)) {
+    const r = repos[0];
+    const plan = [
+      () => tool("Edit", { file_path: `${r.dir}/src/apiKeys.mjs`, old_string: "/** API key helpers", new_string: "/** API key helpers – the prefix is the first 8 hex characters" }, "Addressing the minor review finding."),
+      () => commit(r.dir, `docs: document the key prefix (${issueKey})`),
+      () => tool("mcp__spechub__run_checks", {}),
+    ];
+    return (
+      plan[step]?.() ?? {
+        text: `## Summary\n\nImplemented \`${changeId}\` in ${repos.map((x) => x.name).join(" and ")}; all tasks ticked, checks green.\n\n**Review:** 1 minor finding (prefix length undocumented) – documented in \`src/apiKeys.mjs\`.\n\n**Deviations:** none.`,
+      }
+    );
+  }
+
+  if (/<change_request>/.test(prompt)) {
+    const r = repos[0];
+    const plan = [
+      // "push it yourself" in the request exercises SpecHub's policy guard (git push must be denied).
+      ...(/push it yourself/i.test(prompt) ? [() => tool("Bash", { command: `cd "${r.dir}" && git push origin HEAD`, description: "Push" }, "Pushing the branch.")] : []),
+      () => tool("Write", { file_path: `${r.dir}/src/followUp.mjs`, content: `// Follow-up change for ${issueKey}\nexport const followUp = true;\n` }, "Applying the change request."),
+      () => commit(r.dir, `fix: apply follow-up change (${issueKey})`),
+      () => tool("mcp__spechub__run_checks", {}),
+    ];
+    return plan[step]?.() ?? { text: `Applied the change request in ${r.name} (src/followUp.mjs) and committed it. Checks pass.` };
+  }
+
+  const plan = [];
+  for (const r of repos) {
+    const tasks = `${r.dir}/openspec/changes/${changeId}/tasks.md`;
+    plan.push(() => tool("Read", { file_path: tasks }, `Reading the tasks of ${r.name}.`));
+    plan.push(() =>
+      tool("Write", {
+        file_path: `${r.dir}/src/apiKeys.mjs`,
+        content: `import crypto from "node:crypto";\n\n/** API key helpers (${issueKey}). */\nexport function createKey() {\n  const key = crypto.randomBytes(32).toString("hex");\n  return { key, prefix: key.slice(0, 8), hash: crypto.createHash("sha256").update(key).digest("hex") };\n}\n`,
+      }),
+    );
+    plan.push(() =>
+      tool("Write", {
+        file_path: `${r.dir}/src/apiKeys.test.mjs`,
+        content: `import test from "node:test";\nimport assert from "node:assert";\nimport { createKey } from "./apiKeys.mjs";\n\ntest("stores only the hash", () => {\n  const k = createKey();\n  assert.notStrictEqual(k.hash, k.key);\n  assert.strictEqual(k.prefix, k.key.slice(0, 8));\n});\n`,
+      }),
+    );
+    plan.push(() => tool("Bash", { command: `cd "${r.dir}" && node --test`, description: "Run the tests" }));
+    plan.push(() =>
+      tool("Bash", {
+        command: `cd "${r.dir}" && perl -pi -e 's/^(\\s*)- \\[ \\]/$1- [x]/' "openspec/changes/${changeId}/tasks.md" && git add -A && git commit -q -m "feat: implement ${changeId} (${issueKey})" && git log --oneline -1`,
+        description: "Tick the tasks and commit",
+      }),
+    );
+  }
+  plan.push(() => tool("mcp__spechub__run_checks", {}, "Running SpecHub's gate."));
+  return (
+    plan[step]?.() ?? {
+      text: `## Summary\n\nImplemented \`${changeId}\` in ${repos.map((r) => r.name).join(" and ")}:\n- \`src/apiKeys.mjs\` – key generation, only the hash is stored\n- \`src/apiKeys.test.mjs\` – node:test coverage\n- all tasks ticked\n\nChecks: all green.\n\n**Deviations:** none.`,
+    }
+  );
+}
+
+/** Separate read-only reviewer session: looks at the history once, then reports one MINOR finding. */
+function scriptedReviewer(body) {
+  const messages = body.messages ?? [];
+  const user = blocksText(messages.find((m) => m.role === "user" && /Review the implementation/.test(blocksText(m.content)))?.content);
+  const first = user.match(/^- (.+?) – `(.+?)`/m);
+  const steps = messages.filter((m) => m.role === "assistant").length;
+  if (steps === 0 && first) return { text: "Inspecting the history.", tool: { name: "Bash", input: { command: `cd "${first[2]}" && git log --oneline`, description: "History" } } };
+  return { text: `- [MINOR] ${first?.[1] ?? "repo"}/src/apiKeys.mjs:3 – the prefix length is not documented → mention it in the doc comment\nVerdict: OK` };
+}
+
+function sse(res, event, data) {
+  res.write(`event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`);
+}
+
+const claude = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://localhost:${CLAUDE_PORT}`);
+  if (req.method !== "POST") return send(res, 404, { type: "error", error: { type: "not_found_error", message: `Mock: no route ${req.method} ${url.pathname}` } });
+  const body = await readBody(req);
+  if (url.pathname.endsWith("/count_tokens")) return send(res, 200, { input_tokens: 1000 });
+  if (!url.pathname.endsWith("/v1/messages")) return send(res, 404, { type: "error", error: { type: "not_found_error", message: `Mock: no route ${url.pathname}` } });
+  const step = scriptedCoder(body);
+  const content = [];
+  if (step.text) content.push({ type: "text", text: step.text });
+  if (step.tool) content.push({ type: "tool_use", id: `toolu_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`, name: step.tool.name, input: step.tool.input });
+  if (step.tool) console.log(`[claude] ${body.model} effort=${body.output_config?.effort ?? "-"} ${step.tool.name} ${JSON.stringify(step.tool.input).slice(0, 100)}`);
+  const stopReason = step.tool ? "tool_use" : "end_turn";
+  const usage = { input_tokens: 1000, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+  const message = { id: `msg_${crypto.randomUUID().slice(0, 12)}`, type: "message", role: "assistant", model: body.model ?? "mock", stop_sequence: null };
+  if (!body.stream) return send(res, 200, { ...message, content, stop_reason: stopReason, usage });
+
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+  sse(res, "message_start", { message: { ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 1 } } });
+  content.forEach((block, index) => {
+    if (block.type === "text") {
+      sse(res, "content_block_start", { index, content_block: { type: "text", text: "" } });
+      for (const part of block.text.match(/.{1,40}/gs) ?? []) sse(res, "content_block_delta", { index, delta: { type: "text_delta", text: part } });
+    } else {
+      sse(res, "content_block_start", { index, content_block: { type: "tool_use", id: block.id, name: block.name, input: {} } });
+      sse(res, "content_block_delta", { index, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) } });
+    }
+    sse(res, "content_block_stop", { index });
+  });
+  sse(res, "message_delta", { delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 100 } });
+  sse(res, "message_stop", {});
+  res.end();
+});
+
 jira.listen(JIRA_PORT, () => console.log(`[mock] Jira   http://localhost:${JIRA_PORT}`));
 github.listen(GH_PORT, () => console.log(`[mock] GitHub http://localhost:${GH_PORT}  (repos ${Object.keys(REPOS).map((n) => `${OWNER}/${n}`).join(", ")}, base branch main)`));
 gitlab.listen(GL_PORT, () => console.log(`[mock] GitLab http://localhost:${GL_PORT}  (project ${GL_PROJECT.path}, base branch main)`));
 llm.listen(LLM_PORT, () => console.log(`[mock] LLM    http://localhost:${LLM_PORT}/v1  (model mock-spec-agent)`));
+claude.listen(CLAUDE_PORT, () => console.log(`[mock] Claude http://localhost:${CLAUDE_PORT}  (Anthropic Messages API, scripted coding agent)`));

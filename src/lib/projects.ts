@@ -9,6 +9,10 @@ export interface ProjectRepositoryView {
   provider: ScmKind;
   fullName: string;
   baseBranch: string;
+  /** Implementation stage: empty = auto-detect. */
+  setupCommand: string;
+  /** One per line, optionally "name: command". Empty = auto-detect. */
+  checkCommands: string;
 }
 
 export interface ProjectView {
@@ -30,7 +34,7 @@ export interface ProjectInput {
   jiraBoardName?: string | null;
   onlyMyTickets?: boolean;
   /** Replaces the full repository list (order = priority). */
-  repositories?: { provider?: ScmKind; fullName: string; baseBranch?: string }[];
+  repositories?: { provider?: ScmKind; fullName: string; baseBranch?: string; setupCommand?: string | null; checkCommands?: string | null }[];
 }
 
 type ProjectWithRepos = Project & { repositories: ProjectRepository[]; _count?: { changes: number } };
@@ -47,7 +51,13 @@ function toView(p: ProjectWithRepos): ProjectView {
     onlyMyTickets: p.onlyMyTickets,
     repositories: [...p.repositories]
       .sort((a, b) => a.position - b.position)
-      .map((r) => ({ provider: (isScmKind(r.provider) ? r.provider : "github") as ScmKind, fullName: r.fullName, baseBranch: r.baseBranch })),
+      .map((r) => ({
+        provider: (isScmKind(r.provider) ? r.provider : "github") as ScmKind,
+        fullName: r.fullName,
+        baseBranch: r.baseBranch,
+        setupCommand: r.setupCommand ?? "",
+        checkCommands: r.checkCommands ?? "",
+      })),
     changeCount: p._count?.changes ?? 0,
     createdAt: p.createdAt.toISOString(),
     updatedAt: p.updatedAt.toISOString(),
@@ -69,7 +79,7 @@ export async function getProject(id: string): Promise<ProjectView> {
 
 function normalizeRepositories(input: NonNullable<ProjectInput["repositories"]>) {
   const seen = new Set<string>();
-  const out: { provider: ScmKind; fullName: string; baseBranch: string }[] = [];
+  const out: { provider: ScmKind; fullName: string; baseBranch: string; setupCommand: string | null; checkCommands: string | null }[] = [];
   for (const r of input) {
     const provider: ScmKind = r.provider === undefined ? "github" : isScmKind(r.provider) ? r.provider : (() => {
       throw new AppError(`Unknown repository provider "${r.provider}".`);
@@ -86,7 +96,15 @@ function normalizeRepositories(input: NonNullable<ProjectInput["repositories"]>)
     const key = `${provider}:${fullName.toLowerCase()}`;
     if (seen.has(key)) throw new AppError(`${SCM_LABEL[provider]} repository ${fullName} is listed twice.`);
     seen.add(key);
-    out.push({ provider, fullName, baseBranch: (r.baseBranch ?? "").trim() || "main" });
+    const checkCommands = (r.checkCommands ?? "").trim();
+    if (checkCommands.length > 4000) throw new AppError(`The check commands of ${fullName} are too long.`);
+    out.push({
+      provider,
+      fullName,
+      baseBranch: (r.baseBranch ?? "").trim() || "main",
+      setupCommand: (r.setupCommand ?? "").trim().slice(0, 1000) || null,
+      checkCommands: checkCommands || null,
+    });
   }
   return out;
 }

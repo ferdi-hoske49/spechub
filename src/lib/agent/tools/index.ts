@@ -1,20 +1,42 @@
 import "server-only";
 import path from "node:path";
 import fs from "node:fs/promises";
-import { Type, type Static, type TSchema } from "@mariozechner/pi-ai";
-import type { AgentTool, AgentToolResult } from "@mariozechner/pi-agent-core";
+import { z } from "zod";
 import type { JiraClient } from "@/lib/jira/client";
 import { ticketToPromptText } from "@/lib/jira/client";
 import type { TicketDetail } from "@/lib/jira/types";
 import type { RepoWorkspace } from "@/lib/repo/workspace";
 import type { ValidationResult } from "@/lib/openspec/cli";
+import type { ScmKind } from "@/lib/scm/types";
 import { deleteArtifact, listArtifacts, normalizeArtifactPath, writeArtifact, type ArtifactAction } from "@/lib/specs/artifacts";
+import type { ToolDef, ToolOutput } from "./types";
+
+export type { ToolDef, ToolOutput } from "./types";
 
 export interface ToolRepo {
-  name: string; // owner/repo
+  /** Full path, e.g. owner/repo or group/sub/project. */
+  name: string;
+  /** "<provider>:<fullName>" */
+  key: string;
+  provider: ScmKind;
+  baseBranch: string;
+  sha: string;
   workspace: RepoWorkspace;
-  /** The change is written to (and validated against) the target repository. */
-  target: boolean;
+  /** Specs may be written to this repository (an OpenSpec change per repository). */
+  writable: boolean;
+  /** Default repository of every tool. */
+  primary: boolean;
+}
+
+export interface RepoValidation {
+  key: string;
+  name: string;
+  result: ValidationResult;
+}
+
+export interface ChangeValidation {
+  valid: boolean;
+  repos: RepoValidation[];
 }
 
 export interface ToolContext {
@@ -23,32 +45,20 @@ export interface ToolContext {
   runId: string;
   ticket: TicketDetail;
   jira: JiraClient;
-  /** First entry = target repository; further entries are read-only context. */
+  /** First entry = primary repository. */
   repos: ToolRepo[];
-  onFile: (path: string, action: ArtifactAction) => void;
-  validate: () => Promise<ValidationResult>;
+  onFile: (repo: ToolRepo, path: string, action: ArtifactAction) => void;
+  /** Validates the change in every repository that has artifacts. */
+  validate: () => Promise<ChangeValidation>;
 }
 
-function text(t: string, details: Record<string, unknown> = {}): AgentToolResult<Record<string, unknown>> {
-  return { content: [{ type: "text", text: t }], details };
+function text(t: string, details: Record<string, unknown> = {}): ToolOutput {
+  return { text: t, details };
 }
 
-function tool<P extends TSchema>(def: {
-  name: string;
-  label: string;
-  description: string;
-  parameters: P;
-  sequential?: boolean;
-  execute: (params: Static<P>, signal?: AbortSignal) => Promise<AgentToolResult<Record<string, unknown>>>;
-}): AgentTool<P, Record<string, unknown>> {
-  return {
-    name: def.name,
-    label: def.label,
-    description: def.description,
-    parameters: def.parameters,
-    executionMode: def.sequential ? "sequential" : undefined,
-    execute: (_id, params, signal) => def.execute(params, signal),
-  };
+/** Typed helper: infers the execute() params from the zod shape. */
+function tool<S extends z.ZodRawShape>(def: Omit<ToolDef<S>, "execute"> & { execute: (params: z.infer<z.ZodObject<S>>, signal?: AbortSignal) => Promise<ToolOutput> }): ToolDef {
+  return def as unknown as ToolDef;
 }
 
 export function formatValidation(v: ValidationResult): string {
@@ -57,24 +67,50 @@ export function formatValidation(v: ValidationResult): string {
   return `${v.valid ? "✅ Validation passed with warnings" : "❌ Validation FAILED"}:\n${lines.join("\n")}`;
 }
 
-export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string, unknown>>[] {
-  const target = ctx.repos.find((r) => r.target) ?? ctx.repos[0];
+export function formatChangeValidation(v: ChangeValidation): string {
+  if (!v.repos.length) return "❌ The draft has no artifacts yet – nothing to validate.";
+  if (v.repos.length === 1) return formatValidation(v.repos[0].result);
+  return v.repos.map((r) => `## ${r.name}\n${formatValidation(r.result)}`).join("\n\n");
+}
+
+/** Engine-neutral tool set of the spec agent (adapted to pi / Claude Agent SDK by the engines). */
+export function createTools(ctx: ToolContext): ToolDef[] {
+  const primary = ctx.repos.find((r) => r.primary) ?? ctx.repos[0];
+  const writable = ctx.repos.filter((r) => r.writable);
   const multi = ctx.repos.length > 1;
+  const multiWritable = writable.length > 1;
   // Only offered when the project has more than one repository.
-  const repositorySchema = Type.Optional(
-    Type.String({ description: `Repository to operate on (default: target ${target.name}). One of: ${ctx.repos.map((r) => r.name).join(", ")}.` }),
-  );
-  // Typed as always present so tool params stay well-typed; omitted from the schema for single-repo projects.
+  const repositorySchema = z
+    .string()
+    .describe(`Repository to operate on (default: ${primary.name}). One of: ${ctx.repos.map((r) => r.name).join(", ")}.`)
+    .optional();
+  const specRepositorySchema = z
+    .string()
+    .describe(`Repository whose OpenSpec change this artifact belongs to (default: ${primary.name}). One of: ${writable.map((r) => r.name).join(", ")}.`)
+    .optional();
+  // Typed as always present so tool params stay well-typed; omitted from the schema when there is nothing to choose.
   const repoParam = (multi ? { repository: repositorySchema } : {}) as { repository: typeof repositorySchema };
-  const pick = (name?: string): ToolRepo => {
-    if (!name) return target;
+  const specRepoParam = (multiWritable ? { repository: specRepositorySchema } : {}) as { repository: typeof specRepositorySchema };
+  const find = (name: string, list: ToolRepo[]) => {
     const n = name.trim().toLowerCase();
-    const r = ctx.repos.find((x) => x.name.toLowerCase() === n) ?? ctx.repos.find((x) => x.name.split("/")[1].toLowerCase() === n);
+    return list.find((x) => x.name.toLowerCase() === n) ?? list.find((x) => x.name.split("/").pop()!.toLowerCase() === n);
+  };
+  const pick = (name?: string): ToolRepo => {
+    if (!name) return primary;
+    const r = find(name, ctx.repos);
     if (!r) throw new Error(`Unknown repository "${name}". Available: ${ctx.repos.map((x) => x.name).join(", ")}`);
     return r;
   };
-  const label = (r: ToolRepo, t: string) => (multi ? `${t}\n(repository: ${r.name}${r.target ? ", target" : ", read-only context"})` : t);
+  const pickWritable = (name?: string): ToolRepo => {
+    const r = name ? find(name, ctx.repos) : primary;
+    if (!r) throw new Error(`Unknown repository "${name}". Specs can be written to: ${writable.map((x) => x.name).join(", ")}`);
+    if (!r.writable) throw new Error(`${r.name} is read-only context for this change. Specs can be written to: ${writable.map((x) => x.name).join(", ")}`);
+    return r;
+  };
+  const role = (r: ToolRepo) => (r.writable ? (multiWritable ? "specs allowed" : "target") : "read-only context");
+  const label = (r: ToolRepo, t: string) => (multi ? `${t}\n(repository: ${r.name}, ${role(r)})` : t);
   const repoOf = (params: unknown) => pick((params as { repository?: string }).repository);
+  const nameOfKey = (key: string) => ctx.repos.find((r) => r.key === key)?.name ?? key;
 
   const tools = [
     tool({
@@ -82,9 +118,9 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       label: "Read Jira issue",
       description:
         "Read a Jira issue. Without a key it returns the ticket this change is created for. Use a key to read parent, linked or related issues for more context.",
-      parameters: Type.Object({
-        key: Type.Optional(Type.String({ description: "Issue key, e.g. DEV-17. Omit for the current ticket." })),
-      }),
+      shape: {
+        key: z.string().describe("Issue key, e.g. DEV-17. Omit for the current ticket.").optional(),
+      },
       execute: async ({ key }) => {
         const t = !key || key.toUpperCase() === ctx.ticket.key.toUpperCase() ? ctx.ticket : await ctx.jira.getIssue(key);
         return text(ticketToPromptText(t), { key: t.key });
@@ -96,12 +132,12 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       label: "List repository files",
       description:
         "List files and directories of a repository (read-only snapshot of the base branch). Directories end with '/'. Common build/dependency folders are hidden. Use depth to control recursion.",
-      parameters: Type.Object({
+      shape: {
         ...repoParam,
-        path: Type.Optional(Type.String({ description: "Directory relative to the repository root. Default: root." })),
-        depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 6, description: "Recursion depth (default 2)." })),
-        find: Type.Optional(Type.String({ description: "Instead of listing, return all file paths containing this substring (case-insensitive)." })),
-      }),
+        path: z.string().describe("Directory relative to the repository root. Default: root.").optional(),
+        depth: z.number().int().min(1).max(6).describe("Recursion depth (default 2).").optional(),
+        find: z.string().describe("Instead of listing, return all file paths containing this substring (case-insensitive).").optional(),
+      },
       execute: async (params) => {
         const { path: p, depth, find } = params;
         const r = repoOf(params);
@@ -121,12 +157,12 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       name: "read_repository_file",
       label: "Read repository file",
       description: "Read a text file from a repository. Returns numbered lines. Use offset/limit for large files.",
-      parameters: Type.Object({
+      shape: {
         ...repoParam,
-        path: Type.String({ description: "File path relative to the repository root." }),
-        offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based start line (default 1)." })),
-        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Number of lines (default 400)." })),
-      }),
+        path: z.string().describe("File path relative to the repository root."),
+        offset: z.number().int().min(1).describe("1-based start line (default 1).").optional(),
+        limit: z.number().int().min(1).max(2000).describe("Number of lines (default 400).").optional(),
+      },
       execute: async (params) => {
         const { path: p, offset, limit } = params;
         const repo = repoOf(params);
@@ -141,15 +177,15 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       label: "Search repository",
       description:
         "Search file contents in a repository (like grep). Returns 'path:line: text' matches. Use it to find relevant modules, APIs, types, routes, tests and conventions.",
-      parameters: Type.Object({
+      shape: {
         ...repoParam,
-        query: Type.String({ description: "Text or regular expression to search for." }),
-        regex: Type.Optional(Type.Boolean({ description: "Interpret query as a JavaScript regular expression (default false)." })),
-        caseSensitive: Type.Optional(Type.Boolean()),
-        path: Type.Optional(Type.String({ description: "Restrict to this directory." })),
-        glob: Type.Optional(Type.String({ description: "Restrict to files matching this glob, e.g. **/*.ts or *.{ts,tsx}." })),
-        maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 300 })),
-      }),
+        query: z.string().describe("Text or regular expression to search for."),
+        regex: z.boolean().describe("Interpret query as a JavaScript regular expression (default false).").optional(),
+        caseSensitive: z.boolean().optional(),
+        path: z.string().describe("Restrict to this directory.").optional(),
+        glob: z.string().describe("Restrict to files matching this glob, e.g. **/*.ts or *.{ts,tsx}.").optional(),
+        maxResults: z.number().int().min(1).max(300).optional(),
+      },
       execute: async (params) => {
         const repo = repoOf(params);
         const r = await repo.workspace.search(params);
@@ -162,27 +198,32 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       name: "read_specs",
       label: "Read specs",
       description:
-        "Read OpenSpec content. scope='draft' (default) returns the current draft artifacts of this change (all files, or one via path). scope='repository' lists the (target) repository's existing main specs (openspec/specs/**/spec.md) or returns one of them via path (e.g. 'auth/spec.md' or 'auth'). This replaces `openspec list --specs` / `openspec show`.",
-      parameters: Type.Object({
-        scope: Type.Optional(Type.Union([Type.Literal("draft"), Type.Literal("repository")])),
-        path: Type.Optional(Type.String({ description: "Artifact path (draft) or capability path (repository)." })),
-      }),
-      execute: async ({ scope, path: p }) => {
+        "Read OpenSpec content. scope='draft' (default) returns the current draft artifacts of this change (all files, or one via path). scope='repository' lists a repository's existing main specs (openspec/specs/**/spec.md) or returns one of them via path (e.g. 'auth/spec.md' or 'auth'). This replaces `openspec list --specs` / `openspec show`." +
+        (multi ? " Pass `repository` to choose the repository (draft: only that repository's change)." : ""),
+      shape: {
+        ...repoParam,
+        scope: z.enum(["draft", "repository"]).optional(),
+        path: z.string().describe("Artifact path (draft) or capability path (repository).").optional(),
+      },
+      execute: async (params) => {
+        const { scope, path: p } = params;
+        const explicit = (params as { repository?: string }).repository;
         if (scope === "repository") {
+          const target = repoOf(params);
           const base = "openspec/specs";
-          if (!(await target.workspace.exists(base))) return text("The repository has no openspec/specs directory yet (no existing capabilities).");
+          if (!(await target.workspace.exists(base))) return text(label(target, "The repository has no openspec/specs directory yet (no existing capabilities)."));
           if (p) {
             const rel = p.replace(/^openspec\/specs\//, "").replace(/\/spec\.md$/, "");
             const file = path.posix.join(base, rel, "spec.md");
             const abs = target.workspace.resolve(file);
             const content = await fs.readFile(abs, "utf8").catch(() => null);
-            if (content === null) throw new Error(`No main spec at ${file}. Use read_specs(scope='repository') to list capabilities.`);
-            return text(`# ${file}\n\n${content}`);
+            if (content === null) throw new Error(`No main spec at ${file} in ${target.name}. Use read_specs(scope='repository') to list capabilities.`);
+            return text(label(target, `# ${file}\n\n${content}`));
           }
           const specs: string[] = [];
           for await (const f of target.workspace.walkFiles(base)) if (f.endsWith("/spec.md")) specs.push(f);
           specs.sort();
-          if (!specs.length) return text("No existing main specs in openspec/specs.");
+          if (!specs.length) return text(label(target, "No existing main specs in openspec/specs."));
           const lines: string[] = [];
           for (const f of specs) {
             const content = await fs.readFile(target.workspace.resolve(f), "utf8").catch(() => "");
@@ -190,36 +231,45 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
             const reqs = [...content.matchAll(/^###\s+Requirement:\s*(.+)$/gm)].map((m) => m[1].trim());
             lines.push(`- ${f.replace(/^openspec\/specs\//, "").replace(/\/spec\.md$/, "")}: ${purpose.slice(0, 200)}\n  Requirements: ${reqs.join("; ") || "-"}`);
           }
-          return text(`Existing capabilities (openspec/specs):\n${lines.join("\n")}`, { count: specs.length });
+          return text(label(target, `Existing capabilities (openspec/specs):\n${lines.join("\n")}`), { count: specs.length });
         }
-        const artifacts = await listArtifacts(ctx.specChangeId);
+        const only = explicit ? pick(explicit) : null;
+        const artifacts = await listArtifacts(ctx.specChangeId, only?.key);
+        const header = (key: string) => (multiWritable ? `[${nameOfKey(key)}] ` : "");
         if (p) {
           const norm = normalizeArtifactPath(p);
-          const a = artifacts.find((x) => x.filePath === norm);
-          if (!a) throw new Error(`Draft artifact ${norm} does not exist. Existing: ${artifacts.map((x) => x.filePath).join(", ") || "none"}`);
-          return text(`=== ${a.filePath} ===\n${a.content}`);
+          const repo = only ?? primary;
+          const a = artifacts.find((x) => x.filePath === norm && x.repoKey === repo.key) ?? (only ? undefined : artifacts.find((x) => x.filePath === norm));
+          if (!a) throw new Error(`Draft artifact ${norm} does not exist${multiWritable ? ` in ${repo.name}` : ""}. Existing: ${artifacts.map((x) => header(x.repoKey) + x.filePath).join(", ") || "none"}`);
+          return text(`=== ${header(a.repoKey)}${a.filePath} ===\n${a.content}`);
         }
-        if (!artifacts.length) return text("The draft has no artifacts yet.");
-        return text(artifacts.map((a) => `=== ${a.filePath} ===\n${a.content}`).join("\n\n"), { count: artifacts.length });
+        if (!artifacts.length) return text(only ? `The draft has no artifacts in ${only.name} yet.` : "The draft has no artifacts yet.");
+        return text(artifacts.map((a) => `=== ${header(a.repoKey)}${a.filePath} ===\n${a.content}`).join("\n\n"), { count: artifacts.length });
       },
     }),
 
     tool({
       name: "write_spec",
       label: "Write spec artifact",
-      description: `Create or fully replace one artifact of the draft change openspec/changes/${ctx.changeId}/. Path is relative to the change directory: proposal.md, design.md, tasks.md, specs/<capability-path>/spec.md (or .openspec.yaml). Always pass the COMPLETE file content.`,
+      description:
+        `Create or fully replace one artifact of the draft change openspec/changes/${ctx.changeId}/. Path is relative to the change directory: proposal.md, design.md, tasks.md, specs/<capability-path>/spec.md (or .openspec.yaml). Always pass the COMPLETE file content.` +
+        (multiWritable ? " Pass `repository` to write into another repository's change – every affected repository gets its own complete change." : ""),
       sequential: true,
-      parameters: Type.Object({
-        path: Type.String({ description: "e.g. proposal.md or specs/api-key-management/spec.md" }),
-        content: Type.String({ description: "Complete Markdown content of the file." }),
-      }),
-      execute: async ({ path: p, content }) => {
+      shape: {
+        ...specRepoParam,
+        path: z.string().describe("e.g. proposal.md or specs/api-key-management/spec.md"),
+        content: z.string().describe("Complete Markdown content of the file."),
+      },
+      execute: async (params) => {
+        const { path: p, content } = params;
+        const repo = pickWritable((params as { repository?: string }).repository);
         const norm = normalizeArtifactPath(p);
         if (!content.trim()) throw new Error("Content must not be empty – use delete_spec to remove an artifact.");
         if (norm === ".openspec.yaml" && !/^schema:\s*\S+/m.test(content)) throw new Error(".openspec.yaml must contain a 'schema:' entry.");
-        const action = await writeArtifact(ctx.specChangeId, ctx.runId, norm, content);
-        if (action) ctx.onFile(norm, action);
-        return text(action ? `${action === "added" ? "Created" : "Updated"} ${norm} (${content.length} chars).` : `${norm} unchanged.`, {
+        const action = await writeArtifact(ctx.specChangeId, repo.key, ctx.runId, norm, content);
+        if (action) ctx.onFile(repo, norm, action);
+        const where = multiWritable ? ` in ${repo.name}` : "";
+        return text(action ? `${action === "added" ? "Created" : "Updated"} ${norm}${where} (${content.length} chars).` : `${norm}${where} unchanged.`, {
           path: norm,
           action,
         });
@@ -231,12 +281,14 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       label: "Delete spec artifact",
       description: "Delete an artifact from the draft (e.g. when a capability was renamed). Undoable by the user.",
       sequential: true,
-      parameters: Type.Object({ path: Type.String() }),
-      execute: async ({ path: p }) => {
-        const norm = normalizeArtifactPath(p);
-        const ok = await deleteArtifact(ctx.specChangeId, ctx.runId, norm);
-        if (ok) ctx.onFile(norm, "deleted");
-        return text(ok ? `Deleted ${norm}.` : `${norm} did not exist.`);
+      shape: { ...specRepoParam, path: z.string() },
+      execute: async (params) => {
+        const repo = pickWritable((params as { repository?: string }).repository);
+        const norm = normalizeArtifactPath(params.path);
+        const ok = await deleteArtifact(ctx.specChangeId, repo.key, ctx.runId, norm);
+        if (ok) ctx.onFile(repo, norm, "deleted");
+        const where = multiWritable ? ` in ${repo.name}` : "";
+        return text(ok ? `Deleted ${norm}${where}.` : `${norm}${where} did not exist.`);
       },
     }),
 
@@ -244,14 +296,16 @@ export function createTools(ctx: ToolContext): AgentTool<TSchema, Record<string,
       name: "validate_specs",
       label: "Validate specs",
       description:
-        "Run `openspec validate` (OpenSpec CLI) on the current draft change against the repository's existing specs. Fix all ERRORs before finishing.",
+        "Run `openspec validate` (OpenSpec CLI) on the current draft change against the repository's existing specs" +
+        (multiWritable ? " – in every repository that has artifacts" : "") +
+        ". Fix all ERRORs before finishing.",
       sequential: true,
-      parameters: Type.Object({}),
+      shape: {},
       execute: async () => {
         const v = await ctx.validate();
-        return text(formatValidation(v), { valid: v.valid, issues: v.issues.length });
+        return text(formatChangeValidation(v), { valid: v.valid, repos: v.repos.length });
       },
     }),
   ];
-  return tools as unknown as AgentTool<TSchema, Record<string, unknown>>[];
+  return tools;
 }

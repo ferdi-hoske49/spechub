@@ -29,7 +29,7 @@ export interface ArtifactInstruction {
   dependencies: string[];
 }
 
-function openspecBin(): string {
+export function openspecBin(): string {
   if (process.env.OPENSPEC_BIN) return process.env.OPENSPEC_BIN;
   return path.join(process.cwd(), "node_modules", "@fission-ai", "openspec", "bin", "openspec.js");
 }
@@ -65,6 +65,8 @@ export function runOpenspec(args: string[], cwd: string, timeoutMs = 60_000): Pr
 
 export interface SandboxInput {
   specChangeId: string;
+  /** Distinguishes the sandboxes of a multi-repository change (e.g. the repository key). */
+  repoKey?: string;
   changeId: string;
   artifacts: { filePath: string; content: string }[];
   /** Extracted repository snapshot – its openspec/ directory (specs, config, schemas) is copied. */
@@ -77,7 +79,7 @@ export interface SandboxInput {
  * The repository's existing main specs are included so that MODIFIED deltas validate against them.
  */
 export async function materializeSandbox(input: SandboxInput): Promise<string> {
-  const root = path.join(sandboxDir(), input.specChangeId);
+  const root = path.join(sandboxDir(), input.specChangeId, input.repoKey ? input.repoKey.replace(/[^A-Za-z0-9_.-]+/g, "__") : "_");
   await fs.rm(root, { recursive: true, force: true });
   const osDir = path.join(root, "openspec");
   const repoOpenspec = input.repoDir ? path.join(input.repoDir, "openspec") : null;
@@ -174,6 +176,32 @@ function extractJson(out: string): string {
   const end = out.lastIndexOf("}");
   if (start < 0 || end < start) throw new Error("no json");
   return out.slice(start, end + 1);
+}
+
+export interface ApplyProgress {
+  total: number;
+  complete: number;
+  /** Open tasks (description as written in tasks.md). */
+  pending: string[];
+}
+
+/**
+ * Task progress of a change in a real working copy (`openspec instructions apply`), i.e. the checkboxes of tasks.md.
+ * Returns null when the CLI cannot determine it (e.g. the change has no tasks.md).
+ */
+export async function getApplyProgress(repoDir: string, changeId: string): Promise<ApplyProgress | null> {
+  const res = await runOpenspec(["instructions", "apply", "--change", changeId, "--json"], repoDir);
+  try {
+    const j = JSON.parse(extractJson(res.stdout));
+    const tasks: { description?: string; done?: boolean }[] = Array.isArray(j.tasks) ? j.tasks : [];
+    return {
+      total: Number(j.progress?.total ?? tasks.length),
+      complete: Number(j.progress?.complete ?? tasks.filter((t) => t.done).length),
+      pending: tasks.filter((t) => !t.done).map((t) => String(t.description ?? "")),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function removeSandbox(specChangeId: string) {

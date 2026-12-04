@@ -29,11 +29,18 @@ export function normalizeArtifactPath(input: string): string {
   return p;
 }
 
-export async function listArtifacts(specChangeId: string) {
+/** Artifacts of a change – all repositories, or only those of `repoKey` ("<provider>:<fullName>"). */
+export async function listArtifacts(specChangeId: string, repoKey?: string) {
   return db.specArtifact.findMany({
-    where: { specChangeId, deleted: false },
-    orderBy: { filePath: "asc" },
+    where: { specChangeId, deleted: false, ...(repoKey !== undefined ? { repoKey } : {}) },
+    orderBy: [{ repoKey: "asc" }, { filePath: "asc" }],
   });
+}
+
+/** Repository keys that currently have at least one artifact. */
+export async function artifactRepoKeys(specChangeId: string): Promise<string[]> {
+  const rows = await db.specArtifact.findMany({ where: { specChangeId, deleted: false }, select: { repoKey: true }, distinct: ["repoKey"] });
+  return rows.map((r) => r.repoKey).sort();
 }
 
 /**
@@ -41,12 +48,18 @@ export async function listArtifacts(specChangeId: string) {
  * The first time a run touches a file, the prior state is captured in previousContent (null = did not exist),
  * which gives a single-level undo of the whole run.
  */
-export async function writeArtifact(specChangeId: string, runId: string | null, filePath: string, content: string): Promise<ArtifactAction | null> {
-  const existing = await db.specArtifact.findUnique({ where: { specChangeId_filePath: { specChangeId, filePath } } });
+export async function writeArtifact(
+  specChangeId: string,
+  repoKey: string,
+  runId: string | null,
+  filePath: string,
+  content: string,
+): Promise<ArtifactAction | null> {
+  const existing = await db.specArtifact.findUnique({ where: { specChangeId_repoKey_filePath: { specChangeId, repoKey, filePath } } });
   const normalized = content.endsWith("\n") ? content : content + "\n";
   if (!existing) {
     await db.specArtifact.create({
-      data: { specChangeId, filePath, content: normalized, previousContent: null, lastRunId: runId },
+      data: { specChangeId, repoKey, filePath, content: normalized, previousContent: null, lastRunId: runId },
     });
     return "added";
   }
@@ -63,8 +76,8 @@ export async function writeArtifact(specChangeId: string, runId: string | null, 
   return existing.deleted ? "added" : "modified";
 }
 
-export async function deleteArtifact(specChangeId: string, runId: string | null, filePath: string): Promise<boolean> {
-  const existing = await db.specArtifact.findUnique({ where: { specChangeId_filePath: { specChangeId, filePath } } });
+export async function deleteArtifact(specChangeId: string, repoKey: string, runId: string | null, filePath: string): Promise<boolean> {
+  const existing = await db.specArtifact.findUnique({ where: { specChangeId_repoKey_filePath: { specChangeId, repoKey, filePath } } });
   if (!existing || existing.deleted) return false;
   const firstTouch = runId !== null && existing.lastRunId !== runId;
   await db.specArtifact.update({
@@ -75,14 +88,15 @@ export async function deleteArtifact(specChangeId: string, runId: string | null,
 }
 
 /** Net effect of a run, compared against the captured previous state. */
-export async function runChanges(specChangeId: string, runId: string): Promise<{ path: string; action: ArtifactAction }[]> {
-  const touched = await db.specArtifact.findMany({ where: { specChangeId, lastRunId: runId }, orderBy: { filePath: "asc" } });
-  const result: { path: string; action: ArtifactAction }[] = [];
+export async function runChanges(specChangeId: string, runId: string): Promise<{ repoKey: string; path: string; action: ArtifactAction }[]> {
+  const touched = await db.specArtifact.findMany({ where: { specChangeId, lastRunId: runId }, orderBy: [{ repoKey: "asc" }, { filePath: "asc" }] });
+  const result: { repoKey: string; path: string; action: ArtifactAction }[] = [];
   for (const a of touched) {
     const existedBefore = a.previousContent !== null;
-    if (a.deleted && existedBefore) result.push({ path: a.filePath, action: "deleted" });
-    else if (!a.deleted && !existedBefore) result.push({ path: a.filePath, action: "added" });
-    else if (!a.deleted && a.previousContent !== a.content) result.push({ path: a.filePath, action: "modified" });
+    const base = { repoKey: a.repoKey, path: a.filePath };
+    if (a.deleted && existedBefore) result.push({ ...base, action: "deleted" });
+    else if (!a.deleted && !existedBefore) result.push({ ...base, action: "added" });
+    else if (!a.deleted && a.previousContent !== a.content) result.push({ ...base, action: "modified" });
   }
   return result;
 }

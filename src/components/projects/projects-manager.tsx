@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   FolderKanban,
   GitBranch,
+  Hammer,
   Loader2,
   Plug,
   Plus,
@@ -22,6 +23,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
@@ -38,6 +40,8 @@ interface RepoRow {
   provider: ScmKind;
   fullName: string;
   baseBranch: string;
+  setupCommand: string;
+  checkCommands: string;
   check?: { state: "running" | "ok" | "error"; message?: string };
 }
 
@@ -49,7 +53,7 @@ interface Form {
   repositories: RepoRow[];
 }
 
-const emptyRow = (provider: ScmKind = "github"): RepoRow => ({ provider, fullName: "", baseBranch: "main" });
+const emptyRow = (provider: ScmKind = "github"): RepoRow => ({ provider, fullName: "", baseBranch: "main", setupCommand: "", checkCommands: "" });
 const emptyForm: Form = { name: "", jiraBoardId: null, jiraBoardName: "", onlyMyTickets: true, repositories: [emptyRow()] };
 const PATH_PLACEHOLDER: Record<ScmKind, string> = { github: "owner/repo", gitlab: "group/subgroup/project" };
 
@@ -209,10 +213,15 @@ function ProjectEditor({
         json: { provider: row.provider, repository: row.fullName, baseBranch: row.baseBranch },
       });
       const problems: string[] = [];
-      if (r.repo && !r.repo.canPush) problems.push("no write access");
+      if (r.repo?.canPush === false) problems.push("no write access");
       if (r.baseBranchExists === false) problems.push(`branch “${r.baseBranch}” not found (default: ${r.repo?.defaultBranch})`);
       setRepo(i, {
-        check: problems.length ? { state: "error", message: problems.join(" · ") } : { state: "ok", message: `write access · ${r.baseBranch}` },
+        check: problems.length
+          ? { state: "error", message: problems.join(" · ") }
+          : {
+              state: "ok",
+              message: r.repo?.canPush === null ? `readable · ${r.baseBranch} · write access cannot be verified with this token` : `write access · ${r.baseBranch}`,
+            },
       });
       void loadBranches(row);
     } catch (err) {
@@ -228,7 +237,9 @@ function ProjectEditor({
         jiraBoardId: form.jiraBoardId,
         jiraBoardName: form.jiraBoardName,
         onlyMyTickets: form.onlyMyTickets,
-        repositories: form.repositories.filter((r) => r.fullName.trim()).map(({ provider, fullName, baseBranch }) => ({ provider, fullName, baseBranch })),
+        repositories: form.repositories
+          .filter((r) => r.fullName.trim())
+          .map(({ provider, fullName, baseBranch, setupCommand, checkCommands }) => ({ provider, fullName, baseBranch, setupCommand, checkCommands })),
       };
       const saved = project
         ? await api<ProjectView>(`/api/projects/${project.id}`, { method: "PUT", json: payload })
@@ -320,7 +331,7 @@ function ProjectEditor({
       <Section
         icon={GitBranch}
         title="Repositories"
-        description="GitHub and GitLab repositories can be mixed. The agent reads all repositories of the project. Specs and the feature branch are created in the target repository chosen per ticket – the first one is the default."
+        description="GitHub and GitLab repositories can be mixed. The agent reads all repositories of the project and writes an OpenSpec change (and later the implementation) into every repository a ticket touches – the first one is the default target."
       >
         <div className="space-y-2">
           {form.repositories.map((r, i) => (
@@ -391,13 +402,46 @@ function ProjectEditor({
                   </span>
                 )}
               </div>
+              <details className="group rounded-md border bg-muted/20 px-2.5 py-1.5" open={!!(r.setupCommand || r.checkCommands)}>
+                <summary className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-muted-foreground select-none">
+                  <Hammer className="size-3" /> Implementation commands
+                  <span className="font-normal">
+                    {r.setupCommand || r.checkCommands ? "· configured" : "· auto-detected (package.json, Maven, Gradle, Go, Cargo, Python, Makefile)"}
+                  </span>
+                </summary>
+                <div className="mt-2 grid gap-2 pb-1 sm:grid-cols-[1fr_2fr]">
+                  <div className="space-y-1">
+                    <Label className="text-[11px]">Setup (dependencies)</Label>
+                    <Input
+                      value={r.setupCommand}
+                      onChange={(e) => setRepo(i, { setupCommand: e.target.value })}
+                      placeholder="auto, e.g. npm ci"
+                      className="font-mono text-xs"
+                    />
+                    <p className="text-[10px] text-muted-foreground">Runs before the agent starts, again only when lock files change.</p>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px]">Checks (verification gate) – one per line, optional “name: command”</Label>
+                    <Textarea
+                      value={r.checkCommands}
+                      onChange={(e) => setRepo(i, { checkCommands: e.target.value })}
+                      placeholder={"auto, e.g.\ntypecheck: npm run typecheck\nlint: npm run lint\ntest: npm test"}
+                      rows={3}
+                      className="font-mono text-xs"
+                    />
+                    <p className="text-[10px] text-muted-foreground">
+                      SpecHub runs these after the agent (plus <code>openspec validate</code>) and lets the agent fix failures before pushing.
+                    </p>
+                  </div>
+                </div>
+              </details>
             </div>
           ))}
           {SCM_KINDS.map((k) => (
             <datalist key={k} id={`spechub-repos-${k}`}>
               {(repos[k] ?? []).map((r) => (
                 <option key={r.fullName} value={r.fullName}>
-                  {r.canPush ? "" : "(read-only)"}
+                  {r.canPush === false ? "(read-only)" : ""}
                 </option>
               ))}
             </datalist>

@@ -7,6 +7,7 @@ const nextConfig: NextConfig = {
     "@prisma/adapter-better-sqlite3",
     "@mariozechner/pi-ai",
     "@mariozechner/pi-agent-core",
+    "@anthropic-ai/claude-agent-sdk",
     "@fission-ai/openspec",
   ],
   turbopack: {

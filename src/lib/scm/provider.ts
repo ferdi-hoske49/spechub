@@ -1,5 +1,5 @@
 import "server-only";
-import type { ScmKind, ScmRepoInfo } from "./types";
+import type { CommitFileChange, PullRequestInfo, ScmKind, ScmRepoInfo } from "./types";
 
 /**
  * Low-level primitives every Git hosting provider implements.
@@ -32,6 +32,18 @@ export interface ScmProvider {
     fullName: string,
     opts: { branch: string; baseSha: string; message: string; files: { path: string; content: string }[] },
   ): Promise<{ commitSha: string }>;
+  /**
+   * Appends one commit with `changes` to an existing branch. MUST fail with AppError code BRANCH_MOVED (409)
+   * if the branch head is no longer `expectedHeadSha` – never force-push.
+   */
+  commitToBranch(
+    fullName: string,
+    opts: { branch: string; expectedHeadSha: string; message: string; changes: CommitFileChange[] },
+  ): Promise<{ commitSha: string }>;
+  /** Open pull/merge request from `branch`, or null. */
+  findPullRequest(fullName: string, branch: string): Promise<PullRequestInfo | null>;
+  /** Opens a (draft) pull/merge request from `branch` into `baseBranch`. */
+  createPullRequest(fullName: string, opts: { branch: string; baseBranch: string; title: string; body: string; draft: boolean }): Promise<PullRequestInfo>;
   /** Web URL of a ref (and optional path) for links in the UI. */
   treeUrl(webUrl: string, ref: string, path?: string): string;
 }

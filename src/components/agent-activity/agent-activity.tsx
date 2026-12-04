@@ -15,6 +15,14 @@ import {
   XCircle,
   Info,
   BookOpen,
+  Terminal,
+  FileText,
+  ListTodo,
+  Bot,
+  FlaskConical,
+  ListChecks,
+  Package,
+  AlertTriangle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ClientRunEvent } from "@/hooks/use-run-events";
@@ -28,7 +36,23 @@ const TOOL_ICON: Record<string, typeof Brain> = {
   write_spec: FilePen,
   delete_spec: Trash2,
   validate_specs: ShieldCheck,
+  // Claude Code (implementation runs)
+  Bash: Terminal,
+  Read: FileText,
+  Write: FilePen,
+  Edit: FilePen,
+  MultiEdit: FilePen,
+  NotebookEdit: FilePen,
+  Glob: FolderTree,
+  Grep: Search,
+  TodoWrite: ListTodo,
+  Agent: Bot,
+  Task: Bot,
+  run_checks: FlaskConical,
+  task_progress: ListChecks,
 };
+
+const STAGE_LABEL: Record<string, string> = { setup: "setup", baseline: "baseline", gate: "gate", agent: "check" };
 
 type Item =
   | { kind: "status"; message: string }
@@ -36,11 +60,13 @@ type Item =
   | { kind: "thinking" }
   | { kind: "tool"; id: string; name: string; args: string; done: boolean; isError: boolean; summary: string }
   | { kind: "validation"; valid: boolean; errors: number; warnings: number }
+  | { kind: "check"; id: string; repository: string; name: string; command: string; stage: string; done: boolean; ok: boolean; exitCode: number | null; durationMs: number }
   | { kind: "done"; status: string; error?: string };
 
 function toItems(events: ClientRunEvent[]): Item[] {
   const items: Item[] = [];
   const tools = new Map<string, Extract<Item, { kind: "tool" }>>();
+  const checks = new Map<string, Extract<Item, { kind: "check" }>>();
   for (const e of events) {
     switch (e.type) {
       case "status":
@@ -63,6 +89,17 @@ function toItems(events: ClientRunEvent[]): Item[] {
         if (t) Object.assign(t, { done: true, isError: e.isError, summary: e.summary });
         break;
       }
+      case "check": {
+        if (e.phase === "start") {
+          const c = { kind: "check" as const, id: e.id, repository: e.repository, name: e.name, command: e.command, stage: e.stage, done: false, ok: false, exitCode: null, durationMs: 0 };
+          checks.set(e.id, c);
+          items.push(c);
+        } else {
+          const c = checks.get(e.id);
+          if (c) Object.assign(c, { done: true, ok: !!e.ok, exitCode: e.exitCode ?? null, durationMs: e.durationMs ?? 0 });
+        }
+        break;
+      }
       case "validation":
         items.push({ kind: "validation", valid: e.valid, errors: e.errors, warnings: e.warnings });
         break;
@@ -75,7 +112,7 @@ function toItems(events: ClientRunEvent[]): Item[] {
   return items.reduce<Item[]>((acc, it) => {
     const last = acc[acc.length - 1];
     if (it.kind === "text" && last?.kind === "text") last.text += "\n\n" + it.text;
-    else acc.push(it.kind === "tool" ? it : { ...it });
+    else acc.push(it.kind === "tool" || it.kind === "check" ? it : { ...it });
     return acc;
   }, []);
 }
@@ -149,6 +186,33 @@ function ItemRow({ item, last, active }: { item: Item; last: boolean; active: bo
           <div className="min-w-0">
             <span className="font-semibold">{item.name}</span> <span className="break-all text-muted-foreground">{item.args}</span>
             {item.summary && <div className={cn("truncate text-muted-foreground", item.isError && "text-red-600")}>↳ {item.summary}</div>}
+          </div>
+        </div>
+      );
+    }
+    case "check": {
+      const Icon = item.stage === "setup" ? Package : FlaskConical;
+      const failedBaseline = item.stage === "baseline" && item.done && !item.ok;
+      return (
+        <div className="flex items-start gap-2">
+          {!item.done ? (
+            <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-muted-foreground" />
+          ) : item.ok ? (
+            <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-600" />
+          ) : failedBaseline ? (
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-600" />
+          ) : (
+            <XCircle className="mt-0.5 size-3.5 shrink-0 text-red-600" />
+          )}
+          <div className="min-w-0">
+            <Icon className="mr-1 inline size-3 text-muted-foreground" />
+            <span className="text-muted-foreground">[{STAGE_LABEL[item.stage] ?? item.stage}]</span> <span className="font-semibold">{item.repository}</span> · {item.name}{" "}
+            <span className="break-all text-muted-foreground">{item.command}</span>
+            {item.done && (
+              <span className={cn("ml-1", item.ok ? "text-muted-foreground" : failedBaseline ? "text-amber-700" : "text-red-600")}>
+                {item.ok ? "ok" : `exit ${item.exitCode ?? "?"}`} · {Math.round(item.durationMs / 1000)}s{failedBaseline ? " (already failing before the change)" : ""}
+              </span>
+            )}
           </div>
         </div>
       );

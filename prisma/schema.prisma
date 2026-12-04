@@ -30,9 +30,25 @@ model Settings {
   llmModel             String? // model id, e.g. "claude-sonnet-4-5"
   llmApiKeyEnc         String?
   llmBaseUrl           String? // optional override (proxies / OpenAI-compatible)
-  llmThinkingLevel     String  @default("medium")
+  llmThinkingLevel     String  @default("high") // spec agent (generation & refinement)
   llmAwsRegion         String? // Amazon Bedrock region, e.g. eu-central-1
   llmAwsProfile        String? // Amazon Bedrock: named AWS profile (~/.aws/config); empty = default credential chain
+
+  agentEngine          String? // "pi" | "claude-agent-sdk"; empty = SPECHUB_AGENT_ENGINE or "pi"
+  claudeAuthType       String  @default("api-key") // Claude Agent SDK: "api-key" | "oauth-token" | "environment"
+  claudeTokenEnc       String? // Anthropic API key or Claude OAuth token (claude setup-token)
+  claudeModel          String? // e.g. "claude-opus-5-5" or an alias such as "sonnet"
+  claudeBaseUrl        String? // optional ANTHROPIC_BASE_URL (LLM gateway / proxy)
+
+  // Implementation stage (always Claude Agent SDK – Claude Code harness with built-in tools)
+  implModel            String? // model of implementation runs (default: claude-sonnet-5-5)
+  implThinkingLevel    String? // thinking level / effort of implementation runs (default: medium)
+  implMaxTurns         Int? // safety limit per implementation run (default 400)
+  implMaxBudgetUsd     Float? // optional cost limit per implementation run
+  implSandbox          Boolean @default(false) // run Bash in Claude Code's OS sandbox (filesystem + network isolation)
+  implAllowedDomains   String? // sandbox: extra network domains (one per line), e.g. a corporate Nexus
+  implReview           Boolean @default(true) // fresh-context spec review pass after implementing
+  implAutoPush         Boolean @default(true) // push automatically when all checks pass
 
   updatedAt DateTime @updatedAt
 }
@@ -61,13 +77,18 @@ model ProjectRepository {
   fullName   String // GitHub: owner/repo · GitLab: group/(subgroup/)project
   baseBranch String @default("main")
   position   Int    @default(0)
+  // Implementation stage: empty = auto-detected from the repository (package.json, Maven, Gradle, Go, Cargo, Makefile)
+  setupCommand  String? // e.g. "npm ci"
+  checkCommands String? // one per line, optionally "name: command", e.g. "typecheck: npm run typecheck"
 
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
   @@unique([projectId, provider, fullName])
 }
 
-/// One OpenSpec change per Jira ticket and project (written to one target repository of the project).
+/// One OpenSpec change per Jira ticket and project. The change can span several repositories of the project:
+/// every affected repository gets its own openspec/changes/<changeId>/ (see ChangeRepo). repoProvider/repository
+/// name the primary repository (first target).
 model SpecChange {
   id                 String  @id @default(cuid())
   projectId          String
@@ -76,7 +97,8 @@ model SpecChange {
   changeId           String // OpenSpec change folder name, e.g. dev-142-api-key-management
   status             String  @default("GENERATING") // GENERATING | DRAFT | PUBLISHED | ERROR
   repoProvider       String  @default("github") // "github" | "gitlab"
-  repository         String // full path of the target repository
+  repository         String // full path of the primary target repository
+  repoScope          String  @default("single") // "single" = specs only in the primary repository · "auto" = the agent decides per repository
   baseBranch         String
   baseCommitSha      String?
   branch             String?
@@ -89,20 +111,58 @@ model SpecChange {
   valid              Boolean?
   lastRunId          String? // run that can be undone (single-level undo)
 
+  implStatus         String? // null | RUNNING | SUCCEEDED | ATTENTION | FAILED | CANCELLED
+  implError          String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   project   Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
   artifacts SpecArtifact[]
   runs      AgentRun[]
+  repos     ChangeRepo[]
 
   @@unique([projectId, issueKey])
   @@index([repository, issueKey])
 }
 
+/// Per-repository state of a change: specs validation, feature branch and implementation.
+model ChangeRepo {
+  id                 String    @id @default(cuid())
+  specChangeId       String
+  provider           String    @default("github")
+  fullName           String
+  baseBranch         String
+  baseCommitSha      String? // base branch commit the specs were written against
+  validationJson     String?
+  valid              Boolean?
+  branch             String?
+  branchUrl          String?
+  publishedCommitSha String?
+  publishedAt        DateTime?
+
+  // Implementation
+  remoteHeadSha      String? // feature branch head the local workspace is in sync with
+  pushedAt           DateTime?
+  checksJson         String? // last check run: [{ name, command, ok, exitCode, durationMs, outputTail }]
+  baselineJson       String? // checks on the untouched branch (pre-existing failures)
+  tasksJson          String? // OpenSpec task progress { total, complete }
+  diffJson           String? // files changed vs. the base branch: [{ path, action, additions, deletions }]
+  mrUrl              String?
+  mrNumber           Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  specChange SpecChange @relation(fields: [specChangeId], references: [id], onDelete: Cascade)
+
+  @@unique([specChangeId, provider, fullName])
+}
+
 model SpecArtifact {
   id              String   @id @default(cuid())
   specChangeId    String
+  repoKey         String   @default("") // "<provider>:<fullName>" of the repository this artifact belongs to
   filePath        String // relative to openspec/changes/<changeId>/
   content         String
   previousContent String? // content before the last agent run (null = did not exist)
@@ -112,21 +172,22 @@ model SpecArtifact {
 
   specChange SpecChange @relation(fields: [specChangeId], references: [id], onDelete: Cascade)
 
-  @@unique([specChangeId, filePath])
+  @@unique([specChangeId, repoKey, filePath])
 }
 
-/// Log of agent executions (generate / refine). Not a chat history –
+/// Log of agent executions (generate / refine / implement). Not a chat history –
 /// every run gets the ticket + current specs + the new instruction.
 model AgentRun {
   id           String    @id @default(cuid())
   specChangeId String
-  kind         String // GENERATE | REFINE
+  kind         String // GENERATE | REFINE | IMPLEMENT
   instruction  String?
   status       String    @default("RUNNING") // RUNNING | SUCCEEDED | FAILED | CANCELLED | UNDONE
   summary      String?
   changesJson  String? // [{ path, action: "added" | "modified" | "deleted" }]
   error        String?
   model        String?
+  costUsd      Float? // estimated cost reported by the Claude Agent SDK
   startedAt    DateTime  @default(now())
   finishedAt   DateTime?
 

@@ -26,7 +26,8 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Markdown } from "@/components/markdown";
-import { JiraStatusPill, SpecStatusBadge } from "@/components/status";
+import { ImplStatusBadge, JiraStatusPill, SpecStatusBadge } from "@/components/status";
+import { ImplementationPanel, type ImplAction } from "@/components/implementation/implementation-panel";
 import { SpecViewer } from "@/components/spec-viewer/spec-viewer";
 import { SpecRefinement } from "@/components/spec-refinement/spec-refinement";
 import { AgentActivity } from "@/components/agent-activity/agent-activity";
@@ -37,7 +38,7 @@ import type { TicketDetail } from "@/lib/jira/types";
 import type { SpecChangeView, ValidationView } from "@/lib/specs/types";
 import type { ProjectView } from "@/lib/projects";
 import { SCM_LABEL, type ExistingDetection, type ScmKind } from "@/lib/scm/types";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 // Repo picker values are provider-qualified: "github:owner/repo" / "gitlab:group/sub/project".
 const repoValue = (r: { provider: ScmKind; fullName: string }) => `${r.provider}:${r.fullName}`;
@@ -46,7 +47,10 @@ const parseRepoValue = (v: string) => {
   return { provider: v.slice(0, i) as ScmKind, repository: v.slice(i + 1) };
 };
 
-type Action = "generate" | "refine" | "undo" | "validate" | "publish" | "cancel" | "discard" | "import" | null;
+// "auto" = the agent decides which project repositories get an OpenSpec change (primary: the project's first repository).
+const AUTO = "__auto";
+
+type Action = "generate" | "refine" | "undo" | "validate" | "publish" | "cancel" | "discard" | "import" | ImplAction | null;
 
 export function TicketDetails({ project, issueKey, onChangesUpdated }: { project: ProjectView; issueKey: string; onChangesUpdated: () => void }) {
   const ticketUrl = `/api/jira/issues/${encodeURIComponent(issueKey)}`;
@@ -55,7 +59,7 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
   const ticketQ = useSWR<TicketDetail>(ticketUrl, fetcher, { revalidateOnFocus: false });
   const specQ = useSWR<{ change: SpecChangeView | null }>(specUrl, fetcher, {
     revalidateOnFocus: false,
-    refreshInterval: (d) => (d?.change?.status === "GENERATING" ? 5000 : 0),
+    refreshInterval: (d) => (d?.change?.status === "GENERATING" ? 5000 : d?.change?.running ? 8000 : 0),
   });
   const change = specQ.data?.change ?? null;
   const status = change?.status ?? "NONE";
@@ -63,11 +67,18 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
   const existingQ = useSWR<ExistingDetection>(showDetection ? `${specUrl}/existing` : null, fetcher, { revalidateOnFocus: false });
 
   const [action, setAction] = useState<Action>(null);
-  // Target repository for (re-)generation; defaults to the failed change's repository or the project's first one.
+  // Target of (re-)generation: "auto" (multi-repository projects) or one repository; defaults to the failed change's choice.
+  const multiRepoProject = project.repositories.length > 1;
   const [repoChoice, setRepoChoice] = useState<string | null>(null);
   const targetRepo =
     repoChoice ??
-    (change ? repoValue({ provider: change.repoProvider, fullName: change.repository }) : project.repositories[0] ? repoValue(project.repositories[0]) : "");
+    (multiRepoProject && (!change || change.repoScope === "auto")
+      ? AUTO
+      : change
+        ? repoValue({ provider: change.repoProvider, fullName: change.repository })
+        : project.repositories[0]
+          ? repoValue(project.repositories[0])
+          : "");
   const [tab, setTab] = useState<string | null>(null);
 
   const refreshAll = useCallback(async () => {
@@ -96,7 +107,12 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
   };
 
   const generate = () =>
-    run("generate", () => api(`${specUrl}/generate`, { method: "POST", json: targetRepo ? parseRepoValue(targetRepo) : {} })).then((ok) => ok && setTab("activity"));
+    run("generate", () =>
+      api(`${specUrl}/generate`, {
+        method: "POST",
+        json: targetRepo === AUTO ? { scope: "auto" } : targetRepo ? { ...parseRepoValue(targetRepo), scope: "single" } : {},
+      }),
+    ).then((ok) => ok && setTab("activity"));
   const refine = (instruction: string) => run("refine", () => api(`${specUrl}/refine`, { method: "POST", json: { instruction } }));
   const undo = () => run("undo", () => api(`${specUrl}/undo`, { method: "POST" }), "Last agent change undone");
   const validate = () =>
@@ -107,11 +123,39 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
     });
   const publish = () =>
     run("publish", async () => {
-      const r = await api<{ branch: string; branchUrl: string }>(`${specUrl}/publish`, { method: "POST" });
-      toast.success(`Branch ${r.branch} created`, {
+      const r = await api<{ branch: string; branchUrl: string; branches: { repository: string }[] }>(`${specUrl}/publish`, { method: "POST" });
+      toast.success(r.branches.length > 1 ? `Branch ${r.branch} created in ${r.branches.length} repositories` : `Branch ${r.branch} created`, {
         action: { label: "Open", onClick: () => window.open(r.branchUrl, "_blank", "noopener") },
       });
     });
+  const implement = () => run("implement", () => api(`${specUrl}/implement`, { method: "POST", json: {} })).then((ok) => ok && setTab("activity"));
+  const followUp = (instruction: string) =>
+    run("followup", () => api(`${specUrl}/implement`, { method: "POST", json: { instruction } })).then((ok) => {
+      if (ok) setTab("activity");
+      return ok;
+    });
+  const pushImpl = () =>
+    run("push", async () => {
+      const r = await api<{ results: { repository: string; pushed: number; skipped: string[] }[] }>(`${specUrl}/implement/push`, { method: "POST" });
+      const n = r.results.reduce((x, y) => x + y.pushed, 0);
+      toast.success(`Pushed ${n} commit${n === 1 ? "" : "s"}`);
+      const skipped = r.results.flatMap((x) => x.skipped);
+      if (skipped.length) toast.warning(`Not pushed (symlinks / submodules are not supported): ${skipped.join(", ")}`, { duration: 15_000 });
+    });
+  const createMr = () =>
+    run("mr", async () => {
+      const r = await api<{ mergeRequests: { repository: string; url: string; created: boolean }[] }>(`${specUrl}/implement/merge-request`, { method: "POST" });
+      const first = r.mergeRequests[0];
+      toast.success(r.mergeRequests.some((m) => m.created) ? "Draft created" : "Already exists", {
+        action: first ? { label: "Open", onClick: () => window.open(first.url, "_blank", "noopener") } : undefined,
+      });
+    });
+  const resetImpl = (repoKey?: string) => {
+    const unpushed = (change?.repos ?? []).filter((r) => !repoKey || r.key === repoKey).reduce((n, r) => n + r.impl.unpushed, 0);
+    const msg = `Delete the local implementation workspace${repoKey ? "" : "s"}?${unpushed ? ` ${unpushed} unpushed commit${unpushed === 1 ? " is" : "s are"} lost.` : ""} The remote branches are not touched.`;
+    if (!window.confirm(msg)) return;
+    void run("reset", () => api(`${specUrl}/implement/reset`, { method: "POST", json: repoKey ? { repoKey } : {} }), "Workspace reset");
+  };
   const cancel = () => run("cancel", () => api(`${specUrl}/cancel`, { method: "POST" }), "Cancellation requested");
   const discard = () => {
     const msg =
@@ -124,13 +168,13 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
   const importSpecs = (provider: ScmKind, repository: string, ref: string, path: string) =>
     run("import", () => api(`${specUrl}/import`, { method: "POST", json: { provider, repository, ref, path } }), "Existing specs imported");
   const repoPicker =
-    project.repositories.length > 1 ? (
+    multiRepoProject ? (
       <RepoPicker repositories={project.repositories} value={targetRepo} onChange={setRepoChoice} disabled={action !== null} />
     ) : null;
 
   const ticket = ticketQ.data;
   const hasArtifacts = !!change?.artifacts.length;
-  const activeTab = tab ?? (status === "GENERATING" ? "activity" : hasArtifacts ? "specs" : "ticket");
+  const activeTab = tab ?? (status === "GENERATING" || change?.running ? "activity" : hasArtifacts ? "specs" : "ticket");
   const busy = action !== null;
 
   return (
@@ -157,6 +201,7 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
                 </>
               )}
               {specQ.data && <SpecStatusBadge status={status} />}
+              {change?.implStatus && <ImplStatusBadge status={change.running && change.runningKind === "IMPLEMENT" ? "RUNNING" : change.implStatus} />}
             </div>
             {ticket ? (
               <h1 className="text-xl font-semibold tracking-tight">{ticket.summary}</h1>
@@ -200,7 +245,10 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
               <div className="flex-1">
                 <div className="font-medium">{change?.runs[0]?.kind === "REFINE" ? "Agent is updating the specs…" : "Agent is generating the specs…"}</div>
                 <div className="text-xs text-muted-foreground">
-                  Analysing ticket and repository {change?.repository}@{change?.baseBranch}. You can follow every step in the activity log.
+                  {change?.repoScope === "auto"
+                    ? `Analysing the ticket and all ${project.repositories.length} project repositories – the agent writes a change into every repository that needs code changes.`
+                    : `Analysing ticket and repository ${change?.repository}@${change?.baseBranch}.`}{" "}
+                  You can follow every step in the activity log.
                 </div>
               </div>
               <Button variant="outline" size="sm" onClick={cancel} disabled={busy}>
@@ -228,11 +276,26 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
               )}
             </div>
           ) : status === "PUBLISHED" && change ? (
-            <PublishedPanel change={change} onDiscard={discard} busy={busy} />
+            <PublishedPanel change={change} onDiscard={discard} busy={busy || change.running} />
           ) : change ? (
             <DraftPanel change={change} action={action} busy={busy} onValidate={validate} onUndo={undo} onPublish={publish} onDiscard={discard} />
           ) : null}
         </section>
+
+        {status === "PUBLISHED" && change && (
+          <ImplementationPanel
+            change={change}
+            specUrl={specUrl}
+            action={action}
+            busy={busy}
+            onImplement={implement}
+            onFollowUp={followUp}
+            onPush={pushImpl}
+            onCreateMr={createMr}
+            onReset={resetImpl}
+            onCancel={cancel}
+          />
+        )}
 
         {status === "DRAFT" && change && (
           <section className="space-y-2 rounded-xl border bg-card p-4 shadow-xs">
@@ -246,7 +309,7 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
         <Tabs value={activeTab} onValueChange={setTab}>
           <TabsList>
             <TabsTrigger value="specs" disabled={!hasArtifacts}>
-              Specs {hasArtifacts ? `(${change!.artifacts.length})` : ""}
+              Specs {hasArtifacts ? `(${change!.artifacts.length}${change!.repos.length > 1 ? ` · ${change!.repos.length} repos` : ""})` : ""}
             </TabsTrigger>
             <TabsTrigger value="ticket">Ticket</TabsTrigger>
             <TabsTrigger value="activity" disabled={!change}>
@@ -265,7 +328,7 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
           <TabsContent value="activity" className="mt-3 space-y-4">
             {change && (
               <>
-                <AgentActivity events={events} active={status === "GENERATING"} />
+                <AgentActivity events={events} active={status === "GENERATING" || change.running} />
                 <RunHistory change={change} />
               </>
             )}
@@ -291,17 +354,25 @@ function RepoPicker({
 }) {
   return (
     <Select value={value} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger size="sm" className="max-w-[28rem]" title="Target repository – specs and the feature branch are created here; all project repositories are read as context">
+      <SelectTrigger
+        size="sm"
+        className="max-w-[28rem]"
+        title="Where the specs are written. Auto: the agent creates an OpenSpec change in every repository that needs code changes. A single repository: only there; all project repositories are read as context."
+      >
         <GitBranch className="size-3.5 text-muted-foreground" />
         <SelectValue placeholder="Target repository" />
       </SelectTrigger>
       <SelectContent>
+        <SelectItem value={AUTO}>
+          All affected repositories <span className="text-muted-foreground">· agent decides</span>
+        </SelectItem>
+        <SelectSeparator />
         {repositories.map((r, i) => (
           <SelectItem key={repoValue(r)} value={repoValue(r)}>
             {r.fullName}
             <span className="text-muted-foreground">
               @{r.baseBranch} · {SCM_LABEL[r.provider]}
-              {i === 0 ? " · default" : ""}
+              {i === 0 ? " · primary" : ""} · only this repository
             </span>
           </SelectItem>
         ))}
@@ -481,10 +552,26 @@ function DraftPanel({
             <span className="font-medium">Draft</span>
             <ValidationBadge validation={change.validation} />
           </div>
-          <div className="truncate text-xs text-muted-foreground">
-            <code>openspec/changes/{change.changeId}/</code> → branch <code>{change.plannedBranch}</code> in <code>{change.repository}</code> from{" "}
-            <code>{change.baseBranch}</code>
-          </div>
+          {change.repos.length > 1 ? (
+            <ul className="space-y-0.5 text-xs text-muted-foreground">
+              {change.repos.map((r) => (
+                <li key={r.key} className="flex flex-wrap items-center gap-1.5">
+                  {r.branch ? <CheckCircle2 className="size-3 text-emerald-600" /> : <GitBranch className="size-3" />}
+                  <code>{r.fullName}</code> → <code>{r.plannedBranch}</code> from <code>{r.baseBranch}</code>
+                  <span>
+                    · {r.artifactCount} file{r.artifactCount === 1 ? "" : "s"}
+                  </span>
+                  {r.valid === false && <span className="text-red-600">· invalid</span>}
+                  {r.branch && <span className="text-emerald-700 dark:text-emerald-400">· branch created</span>}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="truncate text-xs text-muted-foreground">
+              <code>openspec/changes/{change.changeId}/</code> → branch <code>{change.plannedBranch}</code> in <code>{change.repository}</code> from{" "}
+              <code>{change.baseBranch}</code>
+            </div>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="ghost" onClick={onDiscard} disabled={busy} title="Discard draft">
@@ -497,7 +584,7 @@ function DraftPanel({
             {action === "undo" ? <Loader2 className="animate-spin" /> : <Undo2 />} Undo last change
           </Button>
           <Button size="sm" onClick={onPublish} disabled={busy || change.valid === false}>
-            {action === "publish" ? <Loader2 className="animate-spin" /> : <GitBranch />} Create Branch
+            {action === "publish" ? <Loader2 className="animate-spin" /> : <GitBranch />} Create Branch{change.repos.length > 1 ? "es" : ""}
           </Button>
         </div>
       </div>
@@ -525,7 +612,7 @@ function DraftPanel({
         <details className="group rounded-md border bg-muted/20 px-3 py-2 text-sm">
           <summary className="cursor-pointer text-xs font-medium text-muted-foreground select-none">
             Agent result · {lastRun.kind === "GENERATE" ? "initial generation" : "refinement"} · {new Date(lastRun.startedAt).toLocaleString()}
-            {lastRun.changes.length > 0 && ` · ${lastRun.changes.map((c) => `${c.path} (${c.action})`).join(", ")}`}
+            {lastRun.changes.length > 0 && ` · ${lastRun.changes.map(changeLabel).join(", ")}`}
           </summary>
           <div className="mt-2">
             {lastRun.instruction && <p className="mb-2 text-xs text-muted-foreground italic">“{lastRun.instruction}”</p>}
@@ -538,6 +625,8 @@ function DraftPanel({
 }
 
 function PublishedPanel({ change, onDiscard, busy }: { change: SpecChangeView; onDiscard: () => void; busy: boolean }) {
+  const repos = change.repos.filter((r) => r.branch);
+  const multi = repos.length > 1;
   const handover = `git fetch origin && git switch ${change.branch}\n# then ask your coding agent:\n# "Implement the OpenSpec change openspec/changes/${change.changeId} – work through tasks.md and tick off each task."`;
   return (
     <div className="space-y-3">
@@ -546,31 +635,48 @@ function PublishedPanel({ change, onDiscard, busy }: { change: SpecChangeView; o
         <div className="min-w-0 flex-1">
           <div className="font-medium">
             Published to <code className="rounded bg-muted px-1">{change.branch}</code>
+            {multi ? ` in ${repos.length} repositories` : ""}
           </div>
-          <div className="text-xs text-muted-foreground">
-            {SCM_LABEL[change.repoProvider]} · {change.repository}
-            {change.publishedCommitSha ? ` · commit ${change.publishedCommitSha.slice(0, 7)}` : ""}
-            {change.publishedAt ? ` · ${new Date(change.publishedAt).toLocaleString()}` : ""}
-          </div>
+          {multi ? (
+            <ul className="mt-0.5 space-y-0.5 text-xs text-muted-foreground">
+              {repos.map((r) => (
+                <li key={r.key} className="flex flex-wrap items-center gap-1.5">
+                  {SCM_LABEL[r.provider]} · {r.fullName}
+                  {r.publishedCommitSha ? ` · commit ${r.publishedCommitSha.slice(0, 7)}` : ""}
+                  {r.branchUrl && (
+                    <a href={r.branchUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 hover:text-foreground">
+                      <ExternalLink className="size-3" />
+                    </a>
+                  )}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="text-xs text-muted-foreground">
+              {SCM_LABEL[change.repoProvider]} · {change.repository}
+              {change.publishedCommitSha ? ` · commit ${change.publishedCommitSha.slice(0, 7)}` : ""}
+              {change.publishedAt ? ` · ${new Date(change.publishedAt).toLocaleString()}` : ""}
+            </div>
+          )}
         </div>
-        <Button size="sm" variant="ghost" onClick={onDiscard} disabled={busy} title="Remove local record">
+        <Button size="sm" variant="ghost" onClick={onDiscard} disabled={busy} title="Remove local record (and implementation workspaces)">
           <Trash2 />
         </Button>
-        {change.branchUrl && (
-          <Button asChild size="sm">
+        {!multi && change.branchUrl && (
+          <Button asChild size="sm" variant="outline">
             <a href={change.branchUrl} target="_blank" rel="noreferrer">
               <ExternalLink /> Open {SCM_LABEL[change.repoProvider]} Branch
             </a>
           </Button>
         )}
       </div>
-      <div className="relative rounded-md border bg-muted/40 p-3">
-        <div className="mb-1 text-[11px] font-medium text-muted-foreground uppercase">Handover</div>
-        <pre className="font-mono text-[12px] whitespace-pre-wrap">{handover}</pre>
+      <details className="relative rounded-md border bg-muted/40 px-3 py-2">
+        <summary className="cursor-pointer text-[11px] font-medium text-muted-foreground uppercase select-none">Manual handover (implement locally instead)</summary>
+        <pre className="mt-2 font-mono text-[12px] whitespace-pre-wrap">{handover}</pre>
         <Button
           size="icon-xs"
           variant="ghost"
-          className="absolute top-2 right-2"
+          className="absolute top-1.5 right-2"
           onClick={() => {
             void navigator.clipboard.writeText(handover);
             toast.success("Copied");
@@ -578,7 +684,7 @@ function PublishedPanel({ change, onDiscard, busy }: { change: SpecChangeView; o
         >
           <Copy />
         </Button>
-      </div>
+      </details>
     </div>
   );
 }
@@ -662,6 +768,17 @@ function Meta({ label, value }: { label: string; value: string }) {
   );
 }
 
+function changeLabel(c: { path: string; action: string; repository?: string }) {
+  return `${c.repository ? `${c.repository}: ` : ""}${c.path} (${c.action})`;
+}
+
+function formatDuration(ms: number) {
+  const s = Math.round(ms / 1000);
+  if (s < 120) return `${s}s`;
+  const m = Math.round(s / 60);
+  return m < 120 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
 function RunHistory({ change }: { change: SpecChangeView }) {
   if (!change.runs.length) return null;
   return (
@@ -671,7 +788,7 @@ function RunHistory({ change }: { change: SpecChangeView }) {
         {change.runs.map((r) => (
           <li key={r.id} className="space-y-1 px-4 py-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium">{r.kind === "GENERATE" ? "Generate" : "Refine"}</span>
+              <span className="font-medium">{r.kind === "GENERATE" ? "Generate" : r.kind === "REFINE" ? "Refine" : r.instruction ? "Implement (follow-up)" : "Implement"}</span>
               <span
                 className={cn(
                   "rounded px-1.5 py-0.5 text-[10px] font-semibold",
@@ -685,12 +802,11 @@ function RunHistory({ change }: { change: SpecChangeView }) {
               </span>
               <span className="text-muted-foreground">{new Date(r.startedAt).toLocaleString()}</span>
               {r.model && <span className="text-muted-foreground">· {r.model}</span>}
-              {r.finishedAt && (
-                <span className="text-muted-foreground">· {Math.round((new Date(r.finishedAt).getTime() - new Date(r.startedAt).getTime()) / 1000)}s</span>
-              )}
+              {r.finishedAt && <span className="text-muted-foreground">· {formatDuration(new Date(r.finishedAt).getTime() - new Date(r.startedAt).getTime())}</span>}
+              {r.costUsd != null && <span className="text-muted-foreground">· ${r.costUsd.toFixed(2)}</span>}
             </div>
             {r.instruction && <p className="text-muted-foreground italic">“{r.instruction}”</p>}
-            {r.changes.length > 0 && <p className="text-muted-foreground">{r.changes.map((c) => `${c.path} (${c.action})`).join(", ")}</p>}
+            {r.changes.length > 0 && <p className="text-muted-foreground">{r.changes.map(changeLabel).join(", ")}</p>}
             {r.error && <p className="text-red-600">{r.error}</p>}
           </li>
         ))}

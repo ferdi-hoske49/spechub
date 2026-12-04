@@ -9,7 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { JiraStatusPill, SpecStatusBadge } from "@/components/status";
+import { ImplStatusBadge, JiraStatusPill, SpecStatusBadge } from "@/components/status";
 import { cn } from "@/lib/utils";
 import type { BoardTickets, TicketGroup, TicketSummary } from "@/lib/jira/types";
 import type { ChangeSummary } from "@/lib/specs/types";
@@ -221,6 +221,7 @@ function TicketRow({
           <span className="font-mono text-[11px] font-medium text-muted-foreground">{issue.key}</span>
           <span className="flex-1" />
           {change && <SpecStatusBadge status={change.status} compact />}
+          {change?.implStatus && <ImplStatusBadge status={change.implStatus} compact />}
           <JiraStatusPill status={issue.status} category={issue.statusCategory} />
         </div>
         <span className="line-clamp-2 text-[13px] leading-snug">{issue.summary}</span>

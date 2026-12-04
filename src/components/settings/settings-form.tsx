@@ -3,10 +3,12 @@
 import { useState } from "react";
 import useSWR from "swr";
 import { toast } from "sonner";
-import { CheckCircle2, Loader2, Plug, Save, XCircle, Bot, GitBranch, GitMerge, SquareKanban, ShieldAlert } from "lucide-react";
+import { CheckCircle2, Loader2, Plug, Save, XCircle, Bot, GitBranch, GitMerge, SquareKanban, ShieldAlert, Hammer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -32,10 +34,26 @@ interface Form {
   llmThinkingLevel: string;
   llmAwsRegion: string;
   llmAwsProfile: string;
+  agentEngine: PublicSettings["agentEngine"];
+  claudeAuthType: PublicSettings["claudeAuthType"];
+  claudeToken: string;
+  claudeModel: string;
+  claudeBaseUrl: string;
+  implModel: string;
+  implThinkingLevel: string;
+  implMaxTurns: string;
+  implMaxBudgetUsd: string;
+  implSandbox: boolean;
+  implAllowedDomains: string;
+  implReview: boolean;
+  implAutoPush: boolean;
 }
 
 const BEDROCK = "amazon-bedrock";
 const BEDROCK_DEFAULT_MODEL = "eu.anthropic.claude-sonnet-4-6";
+const CLAUDE_SDK = "claude-agent-sdk";
+const CLAUDE_DEFAULT_MODEL = "claude-opus-5-5";
+const IMPL_DEFAULT_MODEL = "claude-sonnet-5-5";
 
 function toForm(s: PublicSettings): Form {
   return {
@@ -52,9 +70,22 @@ function toForm(s: PublicSettings): Form {
     llmModel: s.llmModel,
     llmApiKey: "",
     llmBaseUrl: s.llmBaseUrl,
-    llmThinkingLevel: s.llmThinkingLevel || "medium",
+    llmThinkingLevel: s.llmThinkingLevel || "high",
     llmAwsRegion: s.llmAwsRegion,
     llmAwsProfile: s.llmAwsProfile,
+    agentEngine: s.agentEngine,
+    claudeAuthType: s.claudeAuthType,
+    claudeToken: "",
+    claudeModel: s.claudeModel,
+    claudeBaseUrl: s.claudeBaseUrl,
+    implModel: s.implModel,
+    implThinkingLevel: s.implThinkingLevel || "medium",
+    implMaxTurns: s.implMaxTurns != null ? String(s.implMaxTurns) : "",
+    implMaxBudgetUsd: s.implMaxBudgetUsd != null ? String(s.implMaxBudgetUsd) : "",
+    implSandbox: s.implSandbox,
+    implAllowedDomains: s.implAllowedDomains,
+    implReview: s.implReview,
+    implAutoPush: s.implAutoPush,
   };
 }
 
@@ -70,12 +101,14 @@ export function SettingsForm() {
   // Initialise the form once the settings are loaded (state adjustment during render).
   if (settingsQ.data && !form) setForm(toForm(settingsQ.data));
 
-  const providersQ = useSWR<{ providers: string[]; models: { id: string; name: string; reasoning: boolean }[] }>(
-    `/api/llm/models?provider=${encodeURIComponent(form?.llmProvider ?? "")}`,
+  const isClaude = form?.agentEngine === CLAUDE_SDK;
+  const providersQ = useSWR<{ engines: { id: string; label: string }[]; providers: string[]; models: { id: string; name: string; reasoning: boolean }[] }>(
+    form ? `/api/llm/models?engine=${form.agentEngine}&provider=${encodeURIComponent(form.llmProvider ?? "")}` : null,
     fetcher,
     { revalidateOnFocus: false, keepPreviousData: true },
   );
 
+  const claudeModelsQ = useSWR<{ models: { id: string; name: string }[] }>("/api/llm/models?engine=claude-agent-sdk", fetcher, { revalidateOnFocus: false });
   const s = settingsQ.data;
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => (f ? { ...f, [k]: v } : f));
 
@@ -94,7 +127,7 @@ export function SettingsForm() {
     try {
       const payload: Record<string, unknown> = { ...form };
       // Blank secret fields mean "keep the stored value".
-      for (const k of ["jiraToken", "githubToken", "gitlabToken", "llmApiKey"] as const) if (!form[k]) delete payload[k];
+      for (const k of ["jiraToken", "githubToken", "gitlabToken", "llmApiKey", "claudeToken"] as const) if (!form[k]) delete payload[k];
       const updated = await api<PublicSettings>("/api/settings", { method: "PUT", json: payload });
       await settingsQ.mutate(updated, { revalidate: false });
       setForm(toForm(updated));
@@ -145,8 +178,8 @@ export function SettingsForm() {
       return;
     }
     try {
-      const r = await api<{ model: string; reply: string; ms: number }>("/api/settings/test-llm", { method: "POST" });
-      setLlmTest({ state: "ok", message: `${r.model} replied “${r.reply}” in ${r.ms} ms` });
+      const r = await api<{ model: string; reply: string; ms: number; detail: string | null }>("/api/settings/test-llm", { method: "POST" });
+      setLlmTest({ state: "ok", message: `${r.model} replied “${r.reply}” in ${r.ms} ms${r.detail ? ` (${r.detail})` : ""}` });
     } catch (err) {
       setLlmTest({ state: "error", message: (err as Error).message });
     }
@@ -163,6 +196,60 @@ export function SettingsForm() {
 
   const models = providersQ.data?.models ?? [];
   const modelKnown = models.some((m) => m.id === form.llmModel);
+  const engines = providersQ.data?.engines ?? [
+    { id: "pi", label: "Pi agent (multi-provider)" },
+    { id: CLAUDE_SDK, label: "Claude Agent SDK" },
+  ];
+
+  // Claude credentials are shared by the spec agent (Claude engine) and the implementation stage.
+  const claudeCredentials = (
+    <>
+          <Field label="Authentication">
+            <Select value={form.claudeAuthType} onValueChange={(v) => set("claudeAuthType", v as Form["claudeAuthType"])}>
+              <SelectTrigger className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="api-key">Anthropic API key (Claude Console, sk-ant-api…)</SelectItem>
+                <SelectItem value="oauth-token">Claude OAuth token (claude setup-token, sk-ant-oat…)</SelectItem>
+                <SelectItem value="environment">Server environment (env vars / local claude login)</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+          {form.claudeAuthType !== "environment" ? (
+            <Field
+              label={form.claudeAuthType === "api-key" ? "API key" : "OAuth token"}
+              hint={
+                s.hasClaudeToken
+                  ? "A credential is stored – leave blank to keep it."
+                  : form.claudeAuthType === "api-key"
+                    ? `Key of your organisation's Claude Console workspace.${s.serverClaude.hasApiKey ? " ANTHROPIC_API_KEY is set on the server and is used if left empty." : ""}`
+                    : `Run \`claude setup-token\` with your Team/Enterprise account and paste the token.${s.serverClaude.hasOauthToken ? " CLAUDE_CODE_OAUTH_TOKEN is set on the server and is used if left empty." : ""}`
+              }
+            >
+              <Input
+                type="password"
+                value={form.claudeToken}
+                onChange={(e) => set("claudeToken", e.target.value)}
+                placeholder={s.hasClaudeToken ? "•••••••• (stored)" : form.claudeAuthType === "api-key" ? "sk-ant-api…" : "sk-ant-oat…"}
+                autoComplete="new-password"
+              />
+            </Field>
+          ) : (
+            <Field label="Credentials" hint="The Claude Code subprocess inherits the server environment (ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_USE_BEDROCK, …).">
+              <p className="pt-2 text-xs text-muted-foreground">
+                Detected: {s.serverClaude.hasApiKey ? "ANTHROPIC_API_KEY" : ""}
+                {s.serverClaude.hasApiKey && s.serverClaude.hasOauthToken ? ", " : ""}
+                {s.serverClaude.hasOauthToken ? "CLAUDE_CODE_OAUTH_TOKEN" : ""}
+                {!s.serverClaude.hasApiKey && !s.serverClaude.hasOauthToken ? "no Claude credentials in env" : ""}
+              </p>
+            </Field>
+          )}
+          <Field label="Base URL (optional)" hint="ANTHROPIC_BASE_URL – only for an LLM gateway / proxy in front of the Anthropic API.">
+            <Input value={form.claudeBaseUrl} onChange={(e) => set("claudeBaseUrl", e.target.value)} placeholder="https://api.anthropic.com" />
+          </Field>
+    </>
+  );
 
   return (
     <div className="space-y-6 pb-24">
@@ -261,7 +348,52 @@ export function SettingsForm() {
       </Section>
 
       {/* LLM */}
-      <Section icon={Bot} title="LLM (Pi agent)" description="Model used by the spec agent. Leave empty to use the server defaults (LLM_PROVIDER / LLM_MODEL / provider API key env vars).">
+      <Section
+        icon={Bot}
+        title="Spec agent"
+        description="Engine, model and thinking level for generating and refining specs. The tools, prompts and validation are the same for every engine. The implementation has its own model below."
+      >
+        <div className="grid gap-4 md:grid-cols-2">
+          <Field
+            label="Agent engine"
+            hint={
+              isClaude
+                ? "Claude Code harness as a library – authenticate with an Anthropic API key or a Claude OAuth token (Team / Enterprise)."
+                : "Pi agent: many providers (Bedrock, Anthropic, OpenAI, Google, OpenAI-compatible, …)."
+            }
+          >
+            <Select value={form.agentEngine} onValueChange={(v) => set("agentEngine", v as Form["agentEngine"])}>
+              <SelectTrigger className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {engines.map((e) => (
+                  <SelectItem key={e.id} value={e.id}>
+                    {e.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+        </div>
+
+        {isClaude ? (
+        <div className="grid gap-4 md:grid-cols-2">
+          {claudeCredentials}
+          <Field label="Model" hint="Pick a model or type any Claude model id or alias (opus, sonnet, haiku).">
+            <Input value={form.claudeModel} onChange={(e) => set("claudeModel", e.target.value)} list="spechub-claude-models" placeholder={CLAUDE_DEFAULT_MODEL} />
+            <datalist id="spechub-claude-models">
+              {models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </datalist>
+          </Field>
+          <ThinkingField value={form.llmThinkingLevel} onChange={(v) => set("llmThinkingLevel", v)} hint="Mapped to Claude's effort level (off/minimal → low)." />
+        </div>
+        ) : (
+        <>
         {(s.serverLlm.provider || s.serverLlm.model) && (
           <p className="text-xs text-muted-foreground">
             Server default: <code>{s.serverLlm.provider ?? "–"}</code> / <code>{s.serverLlm.model ?? "–"}</code>
@@ -338,22 +470,64 @@ export function SettingsForm() {
             </Field>
             </>
           )}
-          <Field label="Thinking level" hint="Only used for reasoning models.">
-            <Select value={form.llmThinkingLevel} onValueChange={(v) => set("llmThinkingLevel", v)}>
-              <SelectTrigger className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {["off", "minimal", "low", "medium", "high", "xhigh"].map((l) => (
-                  <SelectItem key={l} value={l}>
-                    {l}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+          <ThinkingField value={form.llmThinkingLevel} onChange={(v) => set("llmThinkingLevel", v)} hint="Only used for reasoning models." />
+        </div>
+        </>
+        )}
+        <TestRow label="Save & test model" state={llmTest} onTest={testLlm} />
+      </Section>
+
+      {/* Implementation */}
+      <Section
+        icon={Hammer}
+        title="Implementation"
+        description="The implementation stage always runs Claude Code (Claude Agent SDK) – independent of the spec agent engine, with the same Claude credentials. It works in local workspaces under data/workspaces, runs the repositories' checks and pushes the feature branches via the SCM API."
+      >
+        <div className="grid gap-4 md:grid-cols-2">
+          {!isClaude && claudeCredentials}
+          <Field label="Model" hint={`Claude model for implementation runs (incl. the review subagent). Empty = ${IMPL_DEFAULT_MODEL}.`}>
+            <Input value={form.implModel} onChange={(e) => set("implModel", e.target.value)} list="spechub-impl-models" placeholder={IMPL_DEFAULT_MODEL} />
+            <datalist id="spechub-impl-models">
+              {(claudeModelsQ.data?.models ?? []).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </datalist>
+          </Field>
+          <ThinkingField value={form.implThinkingLevel} onChange={(v) => set("implThinkingLevel", v)} hint="Mapped to Claude's effort (off/minimal → low). Default medium." />
+          <Field label="Max turns" hint="Upper bound of agent turns per run (default 400).">
+            <Input type="number" min={1} value={form.implMaxTurns} onChange={(e) => set("implMaxTurns", e.target.value)} placeholder="400" />
+          </Field>
+          <Field label="Max budget per run (USD, optional)" hint="The run stops when the API cost reaches this value. Only meaningful with API-key billing.">
+            <Input type="number" min={0} step="0.5" value={form.implMaxBudgetUsd} onChange={(e) => set("implMaxBudgetUsd", e.target.value)} placeholder="no limit" />
           </Field>
         </div>
-        <TestRow label="Save & test model" state={llmTest} onTest={testLlm} />
+        <div className="space-y-3">
+          <SwitchRow
+            label="Independent spec review"
+            hint="After the checks pass, a spec-reviewer subagent reviews the implementation against the OpenSpec change; the agent then fixes blocking findings."
+            checked={form.implReview}
+            onChange={(v) => set("implReview", v)}
+          />
+          <SwitchRow
+            label="Push automatically"
+            hint="Push the local commits to the feature branch when all checks pass. Otherwise push manually from the ticket."
+            checked={form.implAutoPush}
+            onChange={(v) => set("implAutoPush", v)}
+          />
+          <SwitchRow
+            label="OS sandbox for shell commands"
+            hint="Runs the agent's Bash commands in Claude Code's sandbox (Seatbelt on macOS, bubblewrap on Linux): writes limited to the workspace, network limited to the domains below. Recommended for shared servers; some builds (Docker, local databases) do not work inside it."
+            checked={form.implSandbox}
+            onChange={(v) => set("implSandbox", v)}
+          />
+        </div>
+        {form.implSandbox && (
+          <Field label="Additional allowed domains" hint={`One per line. Always allowed: ${s.implDefaultDomains.join(", ")} and the configured GitLab host.`}>
+            <Textarea rows={3} value={form.implAllowedDomains} onChange={(e) => set("implAllowedDomains", e.target.value)} placeholder={"nexus.example.com\n*.internal.example.com"} className="font-mono text-xs" />
+          </Field>
+        )}
       </Section>
 
       <div className="fixed right-0 bottom-0 left-0 border-t bg-background/95 backdrop-blur">
@@ -382,6 +556,37 @@ function Section({ icon: Icon, title, description, children }: { icon: typeof Bo
       </div>
       {children}
     </section>
+  );
+}
+
+function SwitchRow({ label, hint, checked, onChange }: { label: string; hint: string; checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <label className="flex cursor-pointer items-start gap-3">
+      <Switch checked={checked} onCheckedChange={onChange} className="mt-0.5" />
+      <span>
+        <span className="block text-sm font-medium">{label}</span>
+        <span className="block text-[11px] text-muted-foreground">{hint}</span>
+      </span>
+    </label>
+  );
+}
+
+function ThinkingField({ value, onChange, hint }: { value: string; onChange: (v: string) => void; hint: string }) {
+  return (
+    <Field label="Thinking level" hint={hint}>
+      <Select value={value} onValueChange={onChange}>
+        <SelectTrigger className="w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {["off", "minimal", "low", "medium", "high", "xhigh"].map((l) => (
+            <SelectItem key={l} value={l}>
+              {l}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
   );
 }
 
