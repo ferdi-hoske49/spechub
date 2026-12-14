@@ -1,6 +1,5 @@
 import "server-only";
 import fs from "node:fs/promises";
-import path from "node:path";
 import { db } from "@/lib/db";
 import { errorMessage } from "@/lib/errors";
 import { JiraClient, ticketToPromptText } from "@/lib/jira/client";
@@ -139,9 +138,7 @@ export async function executeRun(p: RunParams): Promise<void> {
       artifacts: initialArtifacts.filter((a) => a.repoKey === primary.key),
       repoDir: primary.workspace.root,
     });
-    const instructions = await getArtifactInstructions(sandbox, change.changeId);
-    const configText = await fs.readFile(path.join(sandbox, "openspec", "config.yaml"), "utf8").catch(() => "");
-    const schemaName = configText.match(/^schema:\s*(\S+)/m)?.[1] ?? "spec-driven";
+    const { instructions, schemaName } = await getArtifactInstructions(sandbox, change.changeId);
 
     const validate = async (): Promise<ChangeValidation> => {
       const v = await validateChangeRepos(change, repos.map((r) => ({ key: r.key, name: r.name, repoDir: r.workspace.root })));

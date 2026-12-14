@@ -4,8 +4,7 @@ import fsSync from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { sandboxDir } from "@/lib/paths";
-
-export const DEFAULT_OPENSPEC_CONFIG = "schema: spec-driven\n";
+import { changeMeta, changeSchemaFor, defaultOpenspecConfig, installSchemaInto, SPECHUB_SCHEMA } from "./schema";
 
 export interface ValidationIssue {
   level: "ERROR" | "WARNING" | "INFO" | string;
@@ -77,6 +76,8 @@ export interface SandboxInput {
  * Materializes an isolated OpenSpec project:
  *   <sandbox>/openspec/{config.yaml, specs/**, changes/<changeId>/**}
  * The repository's existing main specs are included so that MODIFIED deltas validate against them.
+ * SpecHub's bundled schema is installed into the sandbox (unless the repository has an equal or newer copy), and a change
+ * without .openspec.yaml uses it – or the repository's own custom schema (see changeSchemaFor).
  */
 export async function materializeSandbox(input: SandboxInput): Promise<string> {
   const root = path.join(sandboxDir(), input.specChangeId, input.repoKey ? input.repoKey.replace(/[^A-Za-z0-9_.-]+/g, "__") : "_");
@@ -97,9 +98,10 @@ export async function materializeSandbox(input: SandboxInput): Promise<string> {
   }
   await fs.mkdir(path.join(osDir, "specs"), { recursive: true });
   await fs.mkdir(path.join(osDir, "changes", "archive"), { recursive: true });
-  if (!fsSync.existsSync(path.join(osDir, "config.yaml")) && !fsSync.existsSync(path.join(osDir, "config.yml"))) {
-    await fs.writeFile(path.join(osDir, "config.yaml"), DEFAULT_OPENSPEC_CONFIG);
-  }
+  const configFile = ["config.yaml", "config.yml"].map((f) => path.join(osDir, f)).find((f) => fsSync.existsSync(f));
+  const config = configFile ? await fs.readFile(configFile, "utf8") : null;
+  if (config === null) await fs.writeFile(path.join(osDir, "config.yaml"), defaultOpenspecConfig());
+  await installSchemaInto(osDir);
 
   const changeDir = path.join(osDir, "changes", input.changeId);
   await fs.mkdir(changeDir, { recursive: true });
@@ -110,13 +112,9 @@ export async function materializeSandbox(input: SandboxInput): Promise<string> {
     await fs.writeFile(target, a.content);
   }
   if (!input.artifacts.some((a) => a.filePath === ".openspec.yaml")) {
-    await fs.writeFile(path.join(changeDir, ".openspec.yaml"), defaultChangeMeta());
+    await fs.writeFile(path.join(changeDir, ".openspec.yaml"), changeMeta(changeSchemaFor(config)));
   }
   return root;
-}
-
-export function defaultChangeMeta(schema = "spec-driven"): string {
-  return `schema: ${schema}\ncreated: ${new Date().toISOString().slice(0, 10)}\n`;
 }
 
 export async function validateInSandbox(sandbox: string, changeId: string): Promise<ValidationResult> {
@@ -141,13 +139,15 @@ export async function validateInSandbox(sandbox: string, changeId: string): Prom
   }
 }
 
-/** Collects the artifact instructions for the schema in use (schema-aware via the CLI). */
-export async function getArtifactInstructions(sandbox: string, changeId: string): Promise<ArtifactInstruction[]> {
+/** Collects the artifact instructions for the schema the change uses (schema-aware via the CLI). */
+export async function getArtifactInstructions(sandbox: string, changeId: string): Promise<{ schemaName: string; instructions: ArtifactInstruction[] }> {
   const status = await runOpenspec(["status", "--change", changeId, "--json"], sandbox);
   let artifactIds: string[] = ["proposal", "specs", "design", "tasks"];
+  let schemaName = SPECHUB_SCHEMA;
   try {
     const json = JSON.parse(extractJson(status.stdout));
     if (json.artifactPaths) artifactIds = Object.keys(json.artifactPaths);
+    if (typeof json.schemaName === "string") schemaName = json.schemaName;
   } catch {
     /* fall back to defaults */
   }
@@ -168,7 +168,7 @@ export async function getArtifactInstructions(sandbox: string, changeId: string)
       /* skip artifact without instructions */
     }
   }
-  return result;
+  return { schemaName, instructions: result };
 }
 
 function extractJson(out: string): string {

@@ -1,0 +1,231 @@
+name: spechub
+version: 1
+description: SpecHub workflow – Jira ticket → proposal → specs → design → tasks (with agent/human task ownership) → Claude Code on a feature branch
+artifacts:
+  - id: proposal
+    generates: proposal.md
+    description: Why the change is needed, what changes and which capabilities it touches
+    template: proposal.md
+    instruction: |
+      Create the proposal that establishes WHY this change is needed and WHAT it changes.
+      The source of truth is the Jira ticket (description, acceptance criteria, comments,
+      parent and linked issues). Do not invent requirements beyond it.
+
+      Sections:
+      - **Ticket**: The Jira key and title, one line.
+      - **Why**: 1-3 sentences on the problem or opportunity, in the ticket's terms.
+      - **What Changes**: Bullet list of concrete changes. Mark breaking changes with **BREAKING**.
+      - **Capabilities**: The contract between proposal and specs.
+        - **New Capabilities**: Each becomes `specs/<capability-path>/spec.md`. Name it for a
+          durable system behavior (`user-auth`), not for the work (`add-login-endpoint`).
+          Use kebab-case and follow the project's existing spec organization.
+        - **Modified Capabilities**: Existing capabilities under `openspec/specs/` whose
+          REQUIREMENTS change. Use the exact existing path. Leave empty if none.
+        Research the existing specs before filling this in and reuse an existing
+        capability's exact path instead of introducing a near-duplicate.
+        A change without any capability (pure refactor, tooling, docs) must set
+        `skip_specs: true` in its `.openspec.yaml` (keep the `schema:` line). Do not invent
+        a requirement just to pass validation.
+      - **Acceptance Criteria**: One bullet per acceptance criterion of the ticket, each
+        pointing to the scenario(s) that cover it (`capability › Requirement › Scenario`).
+        If the ticket has no explicit acceptance criteria, list the ones you derived and
+        mark them with **Assumption:**. Every criterion must be covered – a reviewer uses
+        this list to check the change against the ticket.
+      - **Impact**: Affected code, APIs, data, dependencies and systems. In a project with
+        several repositories, name the sibling changes in the other repositories and the
+        contract between them (endpoints, payloads, events, versions).
+
+      Keep it short (about one page). Implementation details belong in design.md.
+    requires: []
+
+  - id: specs
+    generates: "specs/**/*.md"
+    description: Behavior contract (delta specs) for each capability
+    template: spec.md
+    instruction: |
+      Create one delta spec per capability listed in the proposal. A spec is a behavior
+      contract, not an implementation plan.
+
+      Good spec content: observable behavior users or downstream systems rely on; inputs,
+      outputs and error conditions; external constraints (security, privacy, reliability,
+      compatibility); scenarios that can be tested.
+      Avoid: internal class/function names, library choices, step-by-step implementation.
+      Quick test: if the implementation can change without changing externally visible
+      behavior, it does not belong in the spec.
+
+      Paths:
+      - New capability: `specs/<capability-path>/spec.md` exactly as named in the proposal.
+      - Modified capability: the exact existing path of `openspec/specs/<capability-path>/`.
+        Confirm it exists before writing; never move or rename a capability.
+
+      Write the files one at a time, as soon as each is drafted.
+
+      Delta operations (## headers):
+      - `## ADDED Requirements` – new behavior
+      - `## MODIFIED Requirements` – changed behavior; MUST contain the COMPLETE updated
+        requirement block (copy the whole existing block incl. all scenarios, then edit;
+        the header text must match the existing one exactly)
+      - `## REMOVED Requirements` – MUST include **Reason** and **Migration**
+      - `## RENAMED Requirements` – FROM:/TO: format, name changes only
+      If you only add new concerns without changing existing behavior, use ADDED.
+
+      Format:
+      - `### Requirement: <name>` followed by a description of at most 500 characters
+        stating ONE behavior with SHALL/MUST (not should/may). Put examples and edge cases
+        into scenarios; split requirements that cover several behaviors.
+      - Every requirement has at least one `#### Scenario: <name>` (exactly 4 hashtags)
+        with a **WHEN** (or **GIVEN**) step and a **THEN** step.
+      - Map every acceptance criterion of the ticket to at least one scenario, and add
+        scenarios for the error and edge cases the ticket implies.
+      - New capabilities only: start with `## Purpose` – one or two sentences (50+
+        characters) on what the capability is for. Never add `## Purpose` to a delta of an
+        existing capability.
+
+      Example (new capability):
+      ```
+      ## Purpose
+
+      Lets users take their data out of the product in a portable format.
+
+      ## ADDED Requirements
+
+      ### Requirement: User can export data
+      The system SHALL allow users to export their data in CSV format.
+
+      #### Scenario: Successful export
+      - **WHEN** the user clicks "Export"
+      - **THEN** the system downloads a CSV file with all of the user's data
+      ```
+    requires:
+      - proposal
+
+  - id: design
+    generates: design.md
+    description: How the change is implemented, plus assumptions and open questions
+    template: design.md
+    instruction: |
+      Create the design document that explains HOW the change is implemented. Always create
+      it – even for small changes – because it carries the Assumptions and Open Questions
+      the reviewer in SpecHub answers. Keep sections short; omit a section only where noted.
+
+      Sections:
+      - **Context**: Current state of the code relevant to the change – real modules, files,
+        APIs and data models you have verified in the repository. Reference the proposal
+        for motivation instead of restating it.
+      - **Goals / Non-Goals**: Design-level boundaries only.
+      - **Decisions**: Key technical choices with rationale and the alternatives considered.
+        Follow the conventions and patterns the repository already uses.
+      - **Risks / Trade-offs**: `[Risk] → Mitigation`.
+      - **Migration Plan**: Data migrations, rollout, feature flags, rollback. Omit if none.
+      - **Human Involvement**: Everything a person has to do or provide that a coding agent
+        working in the repository cannot – credentials and access, decisions, configuration
+        of external systems, manual or visual verification, deployment steps, coordination
+        with other teams. Each item becomes a `[human]` task in tasks.md. Write "None" if
+        the coding agent can do everything on its own.
+      - **Assumptions**: Every assumption you made because the ticket or the code base did
+        not settle it: `- **Assumption:** <assumption> – <why it is the most likely reading>`.
+      - **Open Questions**: Questions whose answer would change the specs, the approach or
+        the tasks: `- ❓ <question> – Impact: <what would change>`. You cannot ask the user
+        during the run: choose the most likely answer, build the artifacts on it, record it
+        under Assumptions and list the question here. The reviewer answers it by refining
+        the specs before publishing.
+    requires:
+      - proposal
+
+  - id: tasks
+    generates: tasks.md
+    description: Ordered implementation checklist – who does each task, and how it is verified
+    template: tasks.md
+    instruction: |
+      Create the checklist that a coding agent (Claude Code) and the developer work through
+      on the feature branch. SpecHub shows its progress live and tells the developer which
+      tasks are theirs.
+
+      Format (the progress tracking parses it – follow it exactly):
+      - Group tasks under numbered `## N. <Group>` headings, ordered by dependency.
+      - Every task is a checkbox: `- [ ] N.M <description>`.
+      - Only a box holding `x` counts as done; any other marker counts as open.
+
+      **Who does a task – every task has exactly one owner:**
+      - Tasks WITHOUT a tag are done by the coding agent, inside the repository: code,
+        tests, configuration files, migrations, documentation, running build/lint/tests.
+      - Tasks a person must do carry the tag `[human]` directly after the number:
+        `- [ ] 1.2 [human] Create the API key in the vendor portal and store it as
+        VENDOR_API_KEY in the CI variables – needed by 3.1`.
+        Typical `[human]` tasks: provide credentials, secrets or access; take a product or
+        architecture decision; configure external systems (cloud consoles, CI/CD settings,
+        feature-flag services, third-party portals); manual, visual or exploratory
+        verification (e.g. on staging or on a device); production rollout steps;
+        coordination with other teams.
+      - Never tag a task `[human]` just because it is hard. If the agent can do it in the
+        repository, it is the agent's task. If a person only has to check the agent's work,
+        split it: the agent task does the work, a `[human]` task does the check.
+      - Every item of design.md's **Human Involvement** section appears as a `[human]` task.
+      - A `[human]` task states WHAT to do concretely (where, which values, which names),
+        the DONE criterion, and which tasks need it (`– needed by 3.1`) when it blocks
+        agent work.
+      - Place each `[human]` task at the point in the order where its result is needed:
+        prerequisites before the agent tasks that depend on them, manual checks right after
+        the work they check.
+
+      **What does NOT go into tasks.md** – SpecHub and the developer handle these outside
+      the checklist: creating or switching the branch, pushing, opening or updating the
+      pull/merge request, requesting reviews, moving the Jira ticket, archiving the change.
+      A task that is never ticked off blocks the ticket on the SpecHub board.
+
+      Guidelines:
+      - Tasks are small enough for one focused session and name the concrete files or
+        modules they touch (verified paths; say "new file" when it does not exist yet).
+      - Every task states how it is verified – a test, a command (use the repository's real
+        build / test / lint commands), observable behavior, or a delivered artifact.
+      - Each group lands the tests and documentation its own work calls for; do not collect
+        all tests into a final group. A final group is for integration checks only, e.g.
+        running the full test suite and linter.
+      - Include the tests that prove the scenarios of the specs.
+      - In a project with several repositories, list only THIS repository's work. Work in a
+        sibling repository is not a task here; name the dependency in the task text instead.
+
+      Example:
+      ```
+      ## 1. Prerequisites
+
+      - [ ] 1.1 [human] Decide whether exports include archived records (see design.md Open Questions) and refine the specs if the answer is "yes"
+
+      ## 2. Export endpoint
+
+      - [ ] 2.1 Add `GET /api/export` in `src/routes/export.ts` (new file) and verify `npm test -- export` passes
+      - [ ] 2.2 Add CSV formatting in `src/lib/csv.ts` with unit tests for quoting and delimiters
+
+      ## 3. Verification
+
+      - [ ] 3.1 Run `npm run lint && npm test` and fix all failures
+      - [ ] 3.2 [human] Export a real account on staging and check the CSV opens correctly in Excel
+      ```
+    requires:
+      - specs
+      - design
+
+apply:
+  requires: [tasks]
+  tracks: tasks.md
+  instruction: |
+    Implement the change on the checked-out feature branch. SpecHub follows tasks.md, the
+    commits and the changed files live, so keep them accurate.
+
+    - Read proposal.md, design.md, the delta specs and tasks.md first. Follow the
+      repository's conventions (AGENTS.md, CLAUDE.md, README, CONTRIBUTING).
+    - Work through tasks.md in order. Tick a task off (`- [x]`) as soon as it is done and
+      verified – not in a batch at the end.
+    - Tasks tagged `[human]` belong to the developer. Do NOT do them and do NOT tick them
+      off – the developer ticks them in SpecHub. Skip them and continue with the next tasks
+      that do not depend on them. If the next agent task needs the result of an open
+      `[human]` task (a credential, a decision, an external setup), stop and tell the
+      developer which `[human]` task blocks you.
+    - If a task turns out to need a person after all (missing access, a decision the specs
+      do not settle), do not guess: leave it open, add a short note below it
+      (`  - Blocked: <reason>`) and tell the developer.
+    - Run the build, linters and tests the tasks name and fix what breaks.
+    - Commit in small, meaningful commits (e.g. one per task group). Do not push and do not
+      open a pull request – the developer does that from SpecHub.
+    - Do not edit the delta specs to match the code. If the specs are wrong or incomplete,
+      stop and say so; they are refined in SpecHub.
