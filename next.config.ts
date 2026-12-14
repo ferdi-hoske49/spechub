@@ -10,6 +10,10 @@ const nextConfig: NextConfig = {
     "@anthropic-ai/claude-agent-sdk",
     "@fission-ai/openspec",
   ],
+  // Projects moved into the settings.
+  async redirects() {
+    return [{ source: "/projects", destination: "/settings/projects", permanent: true }];
+  },
   turbopack: {
     rules: {
       "*.css": {

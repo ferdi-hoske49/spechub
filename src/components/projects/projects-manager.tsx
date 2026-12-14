@@ -28,11 +28,13 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useWorkspace } from "@/components/workspace-provider";
 import { api, fetcher } from "@/lib/client/api";
 import { cn } from "@/lib/utils";
 import type { JiraBoard } from "@/lib/jira/types";
 import type { ProjectView } from "@/lib/projects";
 import { SCM_KINDS, SCM_LABEL, type ScmKind, type ScmRepoInfo } from "@/lib/scm/types";
+import { WORKSPACES, workspaceLabel, workspaceOf, type WorkspaceId } from "@/lib/workspaces";
 
 const NEW = "new";
 
@@ -47,6 +49,7 @@ interface RepoRow {
 
 interface Form {
   name: string;
+  workspace: WorkspaceId;
   jiraBoardId: number | null;
   jiraBoardName: string;
   onlyMyTickets: boolean;
@@ -54,12 +57,13 @@ interface Form {
 }
 
 const emptyRow = (provider: ScmKind = "github"): RepoRow => ({ provider, fullName: "", baseBranch: "main", setupCommand: "", checkCommands: "" });
-const emptyForm: Form = { name: "", jiraBoardId: null, jiraBoardName: "", onlyMyTickets: true, repositories: [emptyRow()] };
+const emptyForm = (workspace: WorkspaceId): Form => ({ name: "", workspace, jiraBoardId: null, jiraBoardName: "", onlyMyTickets: true, repositories: [emptyRow()] });
 const PATH_PLACEHOLDER: Record<ScmKind, string> = { github: "owner/repo", gitlab: "group/subgroup/project" };
 
 function toForm(p: ProjectView): Form {
   return {
     name: p.name,
+    workspace: workspaceOf(p.workspace),
     jiraBoardId: p.jiraBoardId,
     jiraBoardName: p.jiraBoardName,
     onlyMyTickets: p.onlyMyTickets,
@@ -71,7 +75,8 @@ export function ProjectsManager() {
   const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
-  const projectsQ = useSWR<{ projects: ProjectView[] }>("/api/projects", fetcher, { revalidateOnFocus: false });
+  const { workspace } = useWorkspace();
+  const projectsQ = useSWR<{ projects: ProjectView[] }>(`/api/projects?workspace=${workspace}`, fetcher, { revalidateOnFocus: false });
   const projects = projectsQ.data?.projects;
 
   const requested = params.get("id");
@@ -108,6 +113,7 @@ export function ProjectsManager() {
             </span>
           </button>
         ))}
+        {projects.length === 0 && <p className="px-3 py-2 text-xs text-muted-foreground">No project in the {workspaceLabel(workspace)} workspace yet.</p>}
         <Button variant={selectedId === NEW ? "secondary" : "ghost"} size="sm" className="w-full justify-start" onClick={() => select(NEW)}>
           <Plus /> New project
         </Button>
@@ -119,7 +125,8 @@ export function ProjectsManager() {
           project={selected}
           onSaved={async (p) => {
             await projectsQ.mutate();
-            if (!selected) select(p.id);
+            if (p.workspace !== workspace) router.replace(pathname); // moved to the other workspace
+            else if (!selected) select(p.id);
           }}
           onDeleted={async () => {
             await projectsQ.mutate();
@@ -142,7 +149,8 @@ function ProjectEditor({
   onSaved: (p: ProjectView) => Promise<void>;
   onDeleted: () => Promise<void>;
 }) {
-  const [form, setForm] = useState<Form>(() => (project ? toForm(project) : emptyForm));
+  const { workspace } = useWorkspace();
+  const [form, setForm] = useState<Form>(() => (project ? toForm(project) : emptyForm(workspace)));
   const [saving, setSaving] = useState(false);
   const [boards, setBoards] = useState<JiraBoard[] | null>(null);
   const [boardFilter, setBoardFilter] = useState("");
@@ -234,6 +242,7 @@ function ProjectEditor({
     try {
       const payload = {
         name: form.name,
+        workspace: form.workspace,
         jiraBoardId: form.jiraBoardId,
         jiraBoardName: form.jiraBoardName,
         onlyMyTickets: form.onlyMyTickets,
@@ -244,7 +253,9 @@ function ProjectEditor({
       const saved = project
         ? await api<ProjectView>(`/api/projects/${project.id}`, { method: "PUT", json: payload })
         : await api<ProjectView>("/api/projects", { method: "POST", json: payload });
-      toast.success(project ? "Project saved" : "Project created");
+      toast.success(
+        saved.workspace !== workspace ? `Project moved to the ${workspaceLabel(saved.workspace)} workspace` : project ? "Project saved" : "Project created",
+      );
       setForm(toForm(saved));
       await onSaved(saved);
     } catch (err) {
@@ -279,6 +290,20 @@ function ProjectEditor({
       <Section icon={FolderKanban} title={project ? project.name : "New project"} description="A project combines one Jira board with one or more GitHub or GitLab repositories.">
         <Field label="Name">
           <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. DeveloperHub" />
+        </Field>
+        <Field label="Workspace" hint="Dev holds work projects, Sihu private ones. Each workspace only shows its own projects.">
+          <Select value={form.workspace} onValueChange={(v) => setForm({ ...form, workspace: workspaceOf(v) })}>
+            <SelectTrigger className="w-56">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {WORKSPACES.map((w) => (
+                <SelectItem key={w.id} value={w.id}>
+                  {w.label} · {w.description}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </Field>
       </Section>
 

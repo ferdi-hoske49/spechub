@@ -1,9 +1,10 @@
 "use client";
 
+import { useWorkspace } from "@/components/workspace-provider";
 import { useState } from "react";
 import useSWR from "swr";
 import { toast } from "sonner";
-import { CheckCircle2, Loader2, Plug, Save, XCircle, Bot, GitBranch, GitMerge, SquareKanban, ShieldAlert, Hammer } from "lucide-react";
+import { CheckCircle2, Loader2, Plug, Save, XCircle, Bot, GitBranch, GitMerge, SquareKanban, ShieldAlert, Hammer, GitPullRequest, FolderGit2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -14,6 +15,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, fetcher } from "@/lib/client/api";
 import type { PublicSettings } from "@/lib/settings";
+import type { SkillView } from "@/lib/review/types";
 
 type TestState = { state: "idle" | "running" | "ok" | "error"; message?: string };
 
@@ -23,6 +25,12 @@ interface Form {
   jiraEmail: string;
   jiraToken: string;
   jiraAcceptanceField: string;
+  localReposDir: string;
+  jiraSyncStatus: boolean;
+  jiraStatusTodo: string;
+  jiraStatusInProgress: string;
+  jiraStatusReview: string;
+  jiraStatusDone: string;
   githubApiUrl: string;
   githubToken: string;
   gitlabBaseUrl: string;
@@ -39,21 +47,22 @@ interface Form {
   claudeToken: string;
   claudeModel: string;
   claudeBaseUrl: string;
-  implModel: string;
-  implThinkingLevel: string;
-  implMaxTurns: string;
-  implMaxBudgetUsd: string;
   implSandbox: boolean;
   implAllowedDomains: string;
-  implReview: boolean;
-  implAutoPush: boolean;
+  reviewModel: string;
+  reviewThinkingLevel: string;
+  reviewSkill: string;
+  reviewSkillDirs: string;
 }
 
+// Same defaults as the server (src/lib/settings.ts JIRA_DEFAULT_STATUS) – shown as placeholders.
+const JIRA_STATUS_DEFAULT = { todo: "To Do, Ready, Open", inProgress: "In Progress", review: "In Review, Review, Code Review", done: "Done, Closed, Resolved" };
 const BEDROCK = "amazon-bedrock";
 const BEDROCK_DEFAULT_MODEL = "eu.anthropic.claude-sonnet-4-6";
 const CLAUDE_SDK = "claude-agent-sdk";
 const CLAUDE_DEFAULT_MODEL = "claude-opus-5-5";
-const IMPL_DEFAULT_MODEL = "claude-sonnet-5-5";
+const REVIEW_DEFAULT_MODEL = "claude-opus-5-5";
+const REVIEW_DEFAULT_SKILL = "code-review";
 
 function toForm(s: PublicSettings): Form {
   return {
@@ -62,6 +71,12 @@ function toForm(s: PublicSettings): Form {
     jiraEmail: s.jiraEmail,
     jiraToken: "",
     jiraAcceptanceField: s.jiraAcceptanceField,
+    localReposDir: s.localReposDir,
+    jiraSyncStatus: s.jiraSyncStatus,
+    jiraStatusTodo: s.jiraStatusTodo,
+    jiraStatusInProgress: s.jiraStatusInProgress,
+    jiraStatusReview: s.jiraStatusReview,
+    jiraStatusDone: s.jiraStatusDone,
     githubApiUrl: s.githubApiUrl,
     githubToken: "",
     gitlabBaseUrl: s.gitlabBaseUrl,
@@ -78,18 +93,23 @@ function toForm(s: PublicSettings): Form {
     claudeToken: "",
     claudeModel: s.claudeModel,
     claudeBaseUrl: s.claudeBaseUrl,
-    implModel: s.implModel,
-    implThinkingLevel: s.implThinkingLevel || "medium",
-    implMaxTurns: s.implMaxTurns != null ? String(s.implMaxTurns) : "",
-    implMaxBudgetUsd: s.implMaxBudgetUsd != null ? String(s.implMaxBudgetUsd) : "",
     implSandbox: s.implSandbox,
     implAllowedDomains: s.implAllowedDomains,
-    implReview: s.implReview,
-    implAutoPush: s.implAutoPush,
+    reviewModel: s.reviewModel,
+    reviewThinkingLevel: s.reviewThinkingLevel || "high",
+    reviewSkill: s.reviewSkill,
+    reviewSkillDirs: s.reviewSkillDirs,
   };
 }
 
+/** Every workspace has its own connections and agent configuration – the form starts over when the workspace changes. */
 export function SettingsForm() {
+  const { workspace } = useWorkspace();
+  return <SettingsFormFor key={workspace} />;
+}
+
+function SettingsFormFor() {
+  const { workspace } = useWorkspace();
   const settingsQ = useSWR<PublicSettings>("/api/settings", fetcher, { revalidateOnFocus: false });
   const [form, setForm] = useState<Form | null>(null);
   const [saving, setSaving] = useState(false);
@@ -97,6 +117,7 @@ export function SettingsForm() {
   const [ghTest, setGhTest] = useState<TestState>({ state: "idle" });
   const [glTest, setGlTest] = useState<TestState>({ state: "idle" });
   const [llmTest, setLlmTest] = useState<TestState>({ state: "idle" });
+  const [localTest, setLocalTest] = useState<TestState>({ state: "idle" });
 
   // Initialise the form once the settings are loaded (state adjustment during render).
   if (settingsQ.data && !form) setForm(toForm(settingsQ.data));
@@ -109,6 +130,7 @@ export function SettingsForm() {
   );
 
   const claudeModelsQ = useSWR<{ models: { id: string; name: string }[] }>("/api/llm/models?engine=claude-agent-sdk", fetcher, { revalidateOnFocus: false });
+  const skillsQ = useSWR<{ skills: SkillView[] }>("/api/reviews/skills", fetcher, { revalidateOnFocus: false });
   const s = settingsQ.data;
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => (f ? { ...f, [k]: v } : f));
 
@@ -130,6 +152,7 @@ export function SettingsForm() {
       for (const k of ["jiraToken", "githubToken", "gitlabToken", "llmApiKey", "claudeToken"] as const) if (!form[k]) delete payload[k];
       const updated = await api<PublicSettings>("/api/settings", { method: "PUT", json: payload });
       await settingsQ.mutate(updated, { revalidate: false });
+      void skillsQ.mutate(); // skill directories may have changed
       setForm(toForm(updated));
       if (!silent) toast.success("Settings saved");
       return true;
@@ -168,6 +191,20 @@ export function SettingsForm() {
       setGlTest({ state: "ok", message: `Authenticated as ${r.login}` });
     } catch (err) {
       setGlTest({ state: "error", message: (err as Error).message });
+    }
+  };
+
+  const testLocal = async () => {
+    setLocalTest({ state: "running" });
+    try {
+      const r = await api<{ root: string; repos: { dir: string; remotes: string[] }[] }>("/api/settings/test-local", { method: "POST", json: { dir: form?.localReposDir ?? "" } });
+      const names = r.repos.map((x) => x.dir.slice(r.root.length + 1) || x.dir);
+      setLocalTest({
+        state: r.repos.length ? "ok" : "error",
+        message: r.repos.length ? `${r.repos.length} clone${r.repos.length === 1 ? "" : "s"} found: ${names.slice(0, 6).join(", ")}${names.length > 6 ? ", …" : ""}` : `No git repositories found below ${r.root}`,
+      });
+    } catch (err) {
+      setLocalTest({ state: "error", message: (err as Error).message });
     }
   };
 
@@ -305,6 +342,31 @@ export function SettingsForm() {
           <Field label="Acceptance criteria field (optional)" hint="Custom field id like customfield_10035. If empty, a field named “Acceptance Criteria”/“Akzeptanzkriterien” is detected automatically.">
             <Input value={form.jiraAcceptanceField} onChange={(e) => set("jiraAcceptanceField", e.target.value)} placeholder="customfield_10035" />
           </Field>
+        </div>
+
+        <div className="space-y-3 border-t pt-4">
+          <SwitchRow
+            label="Move tickets in Jira along with the pipeline"
+            hint="Specs published or implementing → In Progress · implemented / pull request open → Review · merged → Done. Each ticket is moved once per stage; a ticket you move by hand stays where it is until the pipeline reaches the next stage. Needs permission to transition issues."
+            checked={form.jiraSyncStatus}
+            onChange={(v) => set("jiraSyncStatus", v)}
+          />
+          {form.jiraSyncStatus && (
+            <div className="grid gap-4 md:grid-cols-4">
+              <Field label="To Do" hint="Only used when you move a ticket back to Ticket by hand.">
+                <Input value={form.jiraStatusTodo} onChange={(e) => set("jiraStatusTodo", e.target.value)} placeholder={JIRA_STATUS_DEFAULT.todo} />
+              </Field>
+              <Field label="In Progress" hint="Status name(s), comma separated – the first one the ticket can move to is used.">
+                <Input value={form.jiraStatusInProgress} onChange={(e) => set("jiraStatusInProgress", e.target.value)} placeholder={JIRA_STATUS_DEFAULT.inProgress} />
+              </Field>
+              <Field label="Review">
+                <Input value={form.jiraStatusReview} onChange={(e) => set("jiraStatusReview", e.target.value)} placeholder={JIRA_STATUS_DEFAULT.review} />
+              </Field>
+              <Field label="Done">
+                <Input value={form.jiraStatusDone} onChange={(e) => set("jiraStatusDone", e.target.value)} placeholder={JIRA_STATUS_DEFAULT.done} />
+              </Field>
+            </div>
+          )}
         </div>
       </Section>
 
@@ -477,17 +539,51 @@ export function SettingsForm() {
         <TestRow label="Save & test model" state={llmTest} onTest={testLlm} />
       </Section>
 
-      {/* Implementation */}
+      {/* Local repositories */}
+      <Section
+        icon={FolderGit2}
+        title="Local repositories"
+        description="Folder with your local clones of this workspace's repositories. The Implement page finds the clone of each repository (by its remote), shows which branch is checked out and checks the feature branch out for you. Claude Code itself runs in your own terminal."
+      >
+        <Field
+          label="Folder"
+          hint="Absolute path (or ~/…) of the folder that contains the clones – subfolders are searched up to three levels deep. SpecHub in Docker only sees folders that are mounted, at the same path (SPECHUB_REPOS_DIR in .env)."
+        >
+          <Input value={form.localReposDir} onChange={(e) => set("localReposDir", e.target.value)} placeholder={workspace === "dev" ? "~/dev/work" : "~/dev/sidehustle"} autoComplete="off" />
+        </Field>
+        <TestRow label="Scan folder" state={localTest} onTest={testLocal} />
+      </Section>
+
+      {/* Agent sandbox */}
       <Section
         icon={Hammer}
-        title="Implementation"
-        description="The implementation stage always runs Claude Code (Claude Agent SDK) – independent of the spec agent engine, with the same Claude credentials. It works in local workspaces under data/workspaces, runs the repositories' checks and pushes the feature branches via the SCM API."
+        title="Agent sandbox"
+        description="The review agent runs Claude Code read-only on a copy of the pull / merge request. Optionally its shell commands run in Claude Code's OS sandbox."
+      >
+        <SwitchRow
+          label="OS sandbox for shell commands"
+          hint="Runs the agent's Bash commands in Claude Code's sandbox (Seatbelt on macOS, bubblewrap on Linux): writes limited to the workspace, network limited to the domains below. Some environments (Docker without extra privileges) do not support it."
+          checked={form.implSandbox}
+          onChange={(v) => set("implSandbox", v)}
+        />
+        {form.implSandbox && (
+          <Field label="Additional allowed domains" hint={`One per line. Always allowed: ${s.implDefaultDomains.join(", ")} and the configured GitLab host.`}>
+            <Textarea rows={3} value={form.implAllowedDomains} onChange={(e) => set("implAllowedDomains", e.target.value)} placeholder={"nexus.example.com\n*.internal.example.com"} className="font-mono text-xs" />
+          </Field>
+        )}
+      </Section>
+
+      {/* Code review */}
+      <Section
+        icon={GitPullRequest}
+        title="Code review"
+        description="Review agent for pull/merge requests (Reviews page). Always Claude Code with the Claude credentials above, strictly read-only: it reads a local copy of the change, never executes it, and follows a review skill. Comments are drafts until you publish them."
       >
         <div className="grid gap-4 md:grid-cols-2">
           {!isClaude && claudeCredentials}
-          <Field label="Model" hint={`Claude model for implementation runs (incl. the review subagent). Empty = ${IMPL_DEFAULT_MODEL}.`}>
-            <Input value={form.implModel} onChange={(e) => set("implModel", e.target.value)} list="spechub-impl-models" placeholder={IMPL_DEFAULT_MODEL} />
-            <datalist id="spechub-impl-models">
+          <Field label="Model" hint={`Claude model of review runs. Empty = ${REVIEW_DEFAULT_MODEL}.`}>
+            <Input value={form.reviewModel} onChange={(e) => set("reviewModel", e.target.value)} list="spechub-review-models" placeholder={REVIEW_DEFAULT_MODEL} />
+            <datalist id="spechub-review-models">
               {(claudeModelsQ.data?.models ?? []).map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name}
@@ -495,38 +591,31 @@ export function SettingsForm() {
               ))}
             </datalist>
           </Field>
-          <ThinkingField value={form.implThinkingLevel} onChange={(v) => set("implThinkingLevel", v)} hint="Mapped to Claude's effort (off/minimal → low). Default medium." />
-          <Field label="Max turns" hint="Upper bound of agent turns per run (default 400).">
-            <Input type="number" min={1} value={form.implMaxTurns} onChange={(e) => set("implMaxTurns", e.target.value)} placeholder="400" />
+          <ThinkingField value={form.reviewThinkingLevel} onChange={(v) => set("reviewThinkingLevel", v)} hint="Mapped to Claude's effort (off/minimal → low). Default high." />
+          <Field label="Default skill" hint={`Preselected when assigning the agent. Empty = ${REVIEW_DEFAULT_SKILL} (bundled).`}>
+            <Input value={form.reviewSkill} onChange={(e) => set("reviewSkill", e.target.value)} list="spechub-review-skills" placeholder={REVIEW_DEFAULT_SKILL} />
+            <datalist id="spechub-review-skills">
+              {(skillsQ.data?.skills ?? []).map((sk) => (
+                <option key={sk.name} value={sk.name}>
+                  {sk.source}
+                </option>
+              ))}
+            </datalist>
           </Field>
-          <Field label="Max budget per run (USD, optional)" hint="The run stops when the API cost reaches this value. Only meaningful with API-key billing.">
-            <Input type="number" min={0} step="0.5" value={form.implMaxBudgetUsd} onChange={(e) => set("implMaxBudgetUsd", e.target.value)} placeholder="no limit" />
+          <Field label="Skill directories" hint="One per line; each holds <skill>/SKILL.md folders (Claude Code skill format). Always searched: ~/.claude/skills and SpecHub's skills/.">
+            <Textarea rows={3} value={form.reviewSkillDirs} onChange={(e) => set("reviewSkillDirs", e.target.value)} placeholder={"~/team-skills\n/opt/review-skills"} className="font-mono text-xs" />
           </Field>
         </div>
-        <div className="space-y-3">
-          <SwitchRow
-            label="Independent spec review"
-            hint="After the checks pass, a spec-reviewer subagent reviews the implementation against the OpenSpec change; the agent then fixes blocking findings."
-            checked={form.implReview}
-            onChange={(v) => set("implReview", v)}
-          />
-          <SwitchRow
-            label="Push automatically"
-            hint="Push the local commits to the feature branch when all checks pass. Otherwise push manually from the ticket."
-            checked={form.implAutoPush}
-            onChange={(v) => set("implAutoPush", v)}
-          />
-          <SwitchRow
-            label="OS sandbox for shell commands"
-            hint="Runs the agent's Bash commands in Claude Code's sandbox (Seatbelt on macOS, bubblewrap on Linux): writes limited to the workspace, network limited to the domains below. Recommended for shared servers; some builds (Docker, local databases) do not work inside it."
-            checked={form.implSandbox}
-            onChange={(v) => set("implSandbox", v)}
-          />
-        </div>
-        {form.implSandbox && (
-          <Field label="Additional allowed domains" hint={`One per line. Always allowed: ${s.implDefaultDomains.join(", ")} and the configured GitLab host.`}>
-            <Textarea rows={3} value={form.implAllowedDomains} onChange={(e) => set("implAllowedDomains", e.target.value)} placeholder={"nexus.example.com\n*.internal.example.com"} className="font-mono text-xs" />
-          </Field>
+        {!!skillsQ.data?.skills.length && (
+          <div className="text-xs text-muted-foreground">
+            Available skills:{" "}
+            {skillsQ.data.skills.map((sk, i) => (
+              <span key={sk.name} title={sk.description}>
+                {i > 0 && ", "}
+                <span className="font-mono text-foreground">{sk.name}</span> ({sk.source})
+              </span>
+            ))}
+          </div>
         )}
       </Section>
 
