@@ -19,6 +19,7 @@ model Settings {
   jiraEmail            String?
   jiraTokenEnc         String?
   jiraAcceptanceField  String? // optional custom field id, e.g. customfield_10035
+  localReposDir        String? // folder with the local clones of this workspace's repositories (absolute, or ~/…)
   jiraSyncStatus       Boolean @default(true) // move Jira tickets along with the pipeline (In Progress → Review → Done)
   jiraStatusTodo       String? // default "To Do, Ready, Open" (only used when a ticket is moved back to Ticket by hand)
   jiraStatusInProgress String? // target status names (comma separated, first match wins); default "In Progress"

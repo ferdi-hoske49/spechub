@@ -9,6 +9,8 @@ services:
         required: false
     environment:
       DATABASE_URL: file:/data/spechub.db
+      # "~" in the local repositories folder (Settings) means the host's home, not the container's
+      SPECHUB_HOST_HOME: ${HOME}
       SPECHUB_DATA_DIR: /data
       LLM_PROVIDER: ${LLM_PROVIDER:-amazon-bedrock}
       LLM_MODEL: ${LLM_MODEL:-eu.anthropic.claude-sonnet-4-6}
@@ -18,6 +20,10 @@ services:
       - spechub-data:/data
       # Bedrock via AWS profile / SSO: share your AWS config read-only (SSO token cache needs write access to ~/.aws/sso/cache)
       - ${HOME}/.aws:/home/node/.aws
+      # Your local clones (Settings → Local repositories): mounted at the SAME absolute path as on the host, read-write,
+      # so SpecHub can show the checked-out branch and switch to the feature branch. Default ~/dev – set SPECHUB_REPOS_DIR
+      # in .env for another parent folder (it has to contain the folders of all workspaces).
+      - ${SPECHUB_REPOS_DIR:-${HOME}/dev}:${SPECHUB_REPOS_DIR:-${HOME}/dev}
     restart: unless-stopped
 
 volumes:
