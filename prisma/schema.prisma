@@ -10,7 +10,7 @@ datasource db {
   provider = "sqlite"
 }
 
-/// Singleton row (id = 1). Secrets are stored AES-256-GCM encrypted.
+/// One row per workspace (id = position in WORKSPACES: dev = 1, sihu = 2). Secrets are stored AES-256-GCM encrypted.
 model Settings {
   id Int @id @default(1)
 
@@ -59,10 +59,11 @@ model Settings {
   updatedAt DateTime @updatedAt
 }
 
-/// A project = one Jira board + one or more GitHub repositories.
+/// A project = one Jira board + one or more GitHub / GitLab repositories. Belongs to exactly one workspace.
 model Project {
   id            String  @id @default(cuid())
   name          String
+  workspace     String  @default("dev") // "dev" (work) | "sihu" (private) – see src/lib/workspaces.ts
   jiraBoardId   Int?
   jiraBoardName String?
   onlyMyTickets Boolean @default(true) // board filter: assignee = currentUser()
@@ -72,6 +73,8 @@ model Project {
 
   repositories ProjectRepository[]
   changes      SpecChange[]
+
+  @@index([workspace])
 }
 
 /// Repositories of a project. The first one (lowest position) is the default target for new specs;

@@ -1,4 +1,7 @@
 import "server-only";
+import os from "node:os";
+import path from "node:path";
+import { currentWorkspace, settingsIdOf } from "@/lib/workspace-context";
 import { db } from "@/lib/db";
 import { decrypt, encrypt } from "@/lib/crypto";
 import { ConfigError } from "@/lib/errors";
@@ -46,6 +49,10 @@ export const SPEC_DEFAULT_THINKING_LEVEL = "high";
 /** Implementation defaults: a faster model with medium effort (the specs already did the thinking). */
 export const IMPL_DEFAULT_MODEL = "claude-sonnet-5-5";
 export const IMPL_DEFAULT_THINKING_LEVEL = "medium";
+/** Code review defaults: the strongest model with thorough reasoning – a review is read-only and short compared to an implementation. */
+export const REVIEW_DEFAULT_MODEL = "claude-opus-5-5";
+export const REVIEW_DEFAULT_THINKING_LEVEL = "high";
+export const REVIEW_DEFAULT_SKILL = "code-review";
 
 export interface ClaudeAgentConfig {
   authType: ClaudeAuthType;
@@ -71,6 +78,15 @@ export interface ImplementationConfig {
 }
 
 export const IMPL_DEFAULT_MAX_TURNS = 400;
+
+export interface ReviewConfig {
+  model: string;
+  thinkingLevel: string;
+  /** Name of the skill used when none is chosen. */
+  skill: string;
+  /** Extra skill directories (configured, one per line; "~" expanded later). */
+  skillDirs: string[];
+}
 
 /** Package registries etc. reachable from the sandboxed shell by default. */
 export const IMPL_DEFAULT_DOMAINS = [
@@ -102,6 +118,12 @@ export interface PublicSettings {
   jiraEmail: string;
   hasJiraToken: boolean;
   jiraAcceptanceField: string;
+  localReposDir: string;
+  jiraSyncStatus: boolean;
+  jiraStatusTodo: string;
+  jiraStatusInProgress: string;
+  jiraStatusReview: string;
+  jiraStatusDone: string;
   githubApiUrl: string;
   hasGithubToken: boolean;
   gitlabBaseUrl: string;
@@ -129,6 +151,10 @@ export interface PublicSettings {
   implReview: boolean;
   implAutoPush: boolean;
   implDefaultDomains: string[];
+  reviewModel: string;
+  reviewThinkingLevel: string;
+  reviewSkill: string;
+  reviewSkillDirs: string;
   /** LLM defaults coming from server environment (if any). */
   serverLlm: { provider: string | null; model: string | null; hasApiKey: boolean; awsRegion: string | null; hasAwsCredentials: boolean };
 }
@@ -140,6 +166,12 @@ export interface SettingsInput {
   /** undefined = keep, "" or null = clear, other = set */
   jiraToken?: string | null;
   jiraAcceptanceField?: string | null;
+  localReposDir?: string | null;
+  jiraSyncStatus?: boolean;
+  jiraStatusTodo?: string | null;
+  jiraStatusInProgress?: string | null;
+  jiraStatusReview?: string | null;
+  jiraStatusDone?: string | null;
   githubApiUrl?: string | null;
   githubToken?: string | null;
   gitlabBaseUrl?: string | null;
@@ -164,6 +196,10 @@ export interface SettingsInput {
   implAllowedDomains?: string | null;
   implReview?: boolean;
   implAutoPush?: boolean;
+  reviewModel?: string | null;
+  reviewThinkingLevel?: string;
+  reviewSkill?: string | null;
+  reviewSkillDirs?: string | null;
 }
 
 /** undefined = keep, null / "" / invalid = clear */
@@ -175,10 +211,12 @@ function numberUpdate(v: number | string | null | undefined, opts: { int?: boole
   return opts.int ? Math.round(n) : n;
 }
 
+/** Settings of the current workspace (each workspace has its own connections and agent configuration). */
 export async function getSettingsRow(): Promise<Settings> {
-  const row = await db.settings.findUnique({ where: { id: 1 } });
+  const id = settingsIdOf(currentWorkspace());
+  const row = await db.settings.findUnique({ where: { id } });
   if (row) return row;
-  return db.settings.create({ data: { id: 1 } });
+  return db.settings.create({ data: { id } });
 }
 
 const trimOrNull = (v: string | null | undefined) => {
@@ -201,6 +239,12 @@ export async function updateSettings(input: SettingsInput): Promise<PublicSettin
     jiraEmail: trimOrNull(input.jiraEmail),
     jiraTokenEnc: secretUpdate(input.jiraToken),
     jiraAcceptanceField: trimOrNull(input.jiraAcceptanceField ?? undefined),
+    localReposDir: trimOrNull(input.localReposDir ?? undefined)?.replace(/\/+$/, ""),
+    jiraSyncStatus: typeof input.jiraSyncStatus === "boolean" ? input.jiraSyncStatus : undefined,
+    jiraStatusTodo: trimOrNull(input.jiraStatusTodo ?? undefined),
+    jiraStatusInProgress: trimOrNull(input.jiraStatusInProgress ?? undefined),
+    jiraStatusReview: trimOrNull(input.jiraStatusReview ?? undefined),
+    jiraStatusDone: trimOrNull(input.jiraStatusDone ?? undefined),
     githubApiUrl: trimOrNull(input.githubApiUrl ?? undefined)?.replace(/\/+$/, ""),
     githubTokenEnc: secretUpdate(input.githubToken),
     gitlabBaseUrl: trimOrNull(input.gitlabBaseUrl ?? undefined)?.replace(/\/+$/, "").replace(/\/api\/v4$/, ""),
@@ -225,9 +269,18 @@ export async function updateSettings(input: SettingsInput): Promise<PublicSettin
     implAllowedDomains: trimOrNull(input.implAllowedDomains ?? undefined),
     implReview: typeof input.implReview === "boolean" ? input.implReview : undefined,
     implAutoPush: typeof input.implAutoPush === "boolean" ? input.implAutoPush : undefined,
+    reviewModel: trimOrNull(input.reviewModel ?? undefined),
+    reviewThinkingLevel: input.reviewThinkingLevel,
+    reviewSkill: trimOrNull(input.reviewSkill ?? undefined),
+    reviewSkillDirs: trimOrNull(input.reviewSkillDirs ?? undefined),
   };
   // The trimOrNull helpers map "" to null; explicit null clears as well.
   if (input.jiraAcceptanceField === null) data.jiraAcceptanceField = null;
+  if (input.localReposDir === null) data.localReposDir = null;
+  if (input.jiraStatusTodo === null) data.jiraStatusTodo = null;
+  if (input.jiraStatusInProgress === null) data.jiraStatusInProgress = null;
+  if (input.jiraStatusReview === null) data.jiraStatusReview = null;
+  if (input.jiraStatusDone === null) data.jiraStatusDone = null;
   if (input.githubApiUrl === null) data.githubApiUrl = null;
   if (input.gitlabBaseUrl === null) data.gitlabBaseUrl = null;
   if (input.llmProvider === null) data.llmProvider = null;
@@ -239,8 +292,11 @@ export async function updateSettings(input: SettingsInput): Promise<PublicSettin
   if (input.claudeBaseUrl === null) data.claudeBaseUrl = null;
   if (input.implModel === null) data.implModel = null;
   if (input.implAllowedDomains === null) data.implAllowedDomains = null;
+  if (input.reviewModel === null) data.reviewModel = null;
+  if (input.reviewSkill === null) data.reviewSkill = null;
+  if (input.reviewSkillDirs === null) data.reviewSkillDirs = null;
   for (const k of Object.keys(data)) if (data[k] === undefined) delete data[k];
-  await db.settings.update({ where: { id: 1 }, data });
+  await db.settings.update({ where: { id: settingsIdOf(currentWorkspace()) }, data });
   return getPublicSettings();
 }
 
@@ -252,6 +308,12 @@ export async function getPublicSettings(): Promise<PublicSettings> {
     jiraEmail: s.jiraEmail ?? "",
     hasJiraToken: !!s.jiraTokenEnc,
     jiraAcceptanceField: s.jiraAcceptanceField ?? "",
+    localReposDir: s.localReposDir ?? "",
+    jiraSyncStatus: s.jiraSyncStatus,
+    jiraStatusTodo: s.jiraStatusTodo ?? "",
+    jiraStatusInProgress: s.jiraStatusInProgress ?? "",
+    jiraStatusReview: s.jiraStatusReview ?? "",
+    jiraStatusDone: s.jiraStatusDone ?? "",
     githubApiUrl: s.githubApiUrl ?? "",
     hasGithubToken: !!s.githubTokenEnc || !!process.env.SPECHUB_GITHUB_TOKEN,
     gitlabBaseUrl: s.gitlabBaseUrl ?? "",
@@ -278,6 +340,10 @@ export async function getPublicSettings(): Promise<PublicSettings> {
     implReview: s.implReview,
     implAutoPush: s.implAutoPush,
     implDefaultDomains: IMPL_DEFAULT_DOMAINS,
+    reviewModel: s.reviewModel ?? "",
+    reviewThinkingLevel: s.reviewThinkingLevel || REVIEW_DEFAULT_THINKING_LEVEL,
+    reviewSkill: s.reviewSkill ?? "",
+    reviewSkillDirs: s.reviewSkillDirs ?? "",
     serverLlm: {
       provider: process.env.LLM_PROVIDER ?? null,
       model: process.env.LLM_MODEL ?? null,
@@ -312,6 +378,47 @@ export async function getJiraConfig(overrides?: Partial<JiraConfig>): Promise<Ji
     token,
     acceptanceField: s.jiraAcceptanceField,
   };
+}
+
+/** Jira statuses of the pipeline stages (names, case-insensitive) and whether tickets are moved at all. */
+export interface JiraSyncConfig {
+  enabled: boolean;
+  todo: string[];
+  inProgress: string[];
+  review: string[];
+  done: string[];
+}
+
+export const JIRA_DEFAULT_STATUS = {
+  todo: "To Do, Ready, Open",
+  inProgress: "In Progress",
+  review: "In Review, Review, Code Review",
+  done: "Done, Closed, Resolved",
+} as const;
+
+const statusNames = (v: string | null | undefined, fallback: string) =>
+  (v?.trim() || fallback)
+    .split(/[,\n]+/)
+    .map((n) => n.trim())
+    .filter(Boolean);
+
+export async function getJiraSyncConfig(): Promise<JiraSyncConfig> {
+  const s = await getSettingsRow();
+  return {
+    enabled: s.jiraSyncStatus,
+    todo: statusNames(s.jiraStatusTodo, JIRA_DEFAULT_STATUS.todo),
+    inProgress: statusNames(s.jiraStatusInProgress, JIRA_DEFAULT_STATUS.inProgress),
+    review: statusNames(s.jiraStatusReview, JIRA_DEFAULT_STATUS.review),
+    done: statusNames(s.jiraStatusDone, JIRA_DEFAULT_STATUS.done),
+  };
+}
+
+/** Folder with the local clones of the current workspace ("~" = the host's home, see SPECHUB_HOST_HOME), null = not configured. */
+export async function getLocalReposDir(): Promise<string | null> {
+  const dir = (await getSettingsRow()).localReposDir?.trim();
+  if (!dir) return null;
+  const home = process.env.SPECHUB_HOST_HOME || os.homedir();
+  return path.resolve(dir === "~" ? home : dir.startsWith("~/") ? path.join(home, dir.slice(2)) : dir);
 }
 
 export async function getGithubConfig(overrides?: Partial<GithubConfig>): Promise<GithubConfig> {
@@ -398,5 +505,20 @@ export async function getImplementationConfig(): Promise<ImplementationConfig> {
     allowedDomains: [...new Set([...IMPL_DEFAULT_DOMAINS, ...(gitlabHost ? [gitlabHost] : []), ...extra])],
     review: s.implReview,
     autoPush: s.implAutoPush,
+  };
+}
+
+export async function getReviewConfig(): Promise<ReviewConfig> {
+  const s = await getSettingsRow();
+  const dirs = [s.reviewSkillDirs ?? "", process.env.SPECHUB_REVIEW_SKILL_DIRS ?? ""]
+    .join("\n")
+    .split(/\n+/)
+    .map((d) => d.trim())
+    .filter(Boolean);
+  return {
+    model: s.reviewModel || process.env.SPECHUB_REVIEW_MODEL || REVIEW_DEFAULT_MODEL,
+    thinkingLevel: s.reviewThinkingLevel || process.env.SPECHUB_REVIEW_THINKING_LEVEL || REVIEW_DEFAULT_THINKING_LEVEL,
+    skill: s.reviewSkill || process.env.SPECHUB_REVIEW_SKILL || REVIEW_DEFAULT_SKILL,
+    skillDirs: [...new Set(dirs)],
   };
 }

@@ -4,6 +4,7 @@ import { AppError, ConfigError } from "@/lib/errors";
 import { normalizeRepoPath } from "@/lib/scm/normalize";
 import type { Project, ProjectRepository } from "@/generated/prisma/client";
 import { isScmKind, SCM_LABEL, type RepoKey, type ScmKind } from "@/lib/scm/types";
+import { isWorkspaceId, workspaceOf, type WorkspaceId } from "@/lib/workspaces";
 
 export interface ProjectRepositoryView {
   provider: ScmKind;
@@ -18,6 +19,7 @@ export interface ProjectRepositoryView {
 export interface ProjectView {
   id: string;
   name: string;
+  workspace: WorkspaceId;
   jiraBoardId: number | null;
   jiraBoardName: string;
   onlyMyTickets: boolean;
@@ -30,6 +32,7 @@ export interface ProjectView {
 
 export interface ProjectInput {
   name?: string;
+  workspace?: string;
   jiraBoardId?: number | null;
   jiraBoardName?: string | null;
   onlyMyTickets?: boolean;
@@ -46,6 +49,7 @@ function toView(p: ProjectWithRepos): ProjectView {
   return {
     id: p.id,
     name: p.name,
+    workspace: workspaceOf(p.workspace),
     jiraBoardId: p.jiraBoardId,
     jiraBoardName: p.jiraBoardName ?? "",
     onlyMyTickets: p.onlyMyTickets,
@@ -66,8 +70,9 @@ function toView(p: ProjectWithRepos): ProjectView {
 
 const include = { repositories: true, _count: { select: { changes: true } } } as const;
 
-export async function listProjects(): Promise<ProjectView[]> {
-  const rows = await db.project.findMany({ include, orderBy: { createdAt: "asc" } });
+/** All projects, or only those of one workspace. */
+export async function listProjects(workspace?: WorkspaceId): Promise<ProjectView[]> {
+  const rows = await db.project.findMany({ where: workspace ? { workspace } : undefined, include, orderBy: { createdAt: "asc" } });
   return rows.map(toView);
 }
 
@@ -116,6 +121,10 @@ function projectData(input: ProjectInput) {
     if (!name) throw new AppError("The project name must not be empty.");
     if (name.length > 100) throw new AppError("The project name is too long (max 100 characters).");
     data.name = name;
+  }
+  if (input.workspace !== undefined) {
+    if (!isWorkspaceId(input.workspace)) throw new AppError(`Unknown workspace "${input.workspace}".`);
+    data.workspace = input.workspace;
   }
   if (input.jiraBoardId !== undefined) data.jiraBoardId = input.jiraBoardId === null ? null : Number(input.jiraBoardId) || null;
   if (input.jiraBoardName !== undefined) data.jiraBoardName = input.jiraBoardName?.trim() || null;

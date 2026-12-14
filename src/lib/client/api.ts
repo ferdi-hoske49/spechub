@@ -10,9 +10,21 @@ export class ApiError extends Error {
   }
 }
 
+let activeWorkspace: string | null = null;
+
+/** Set by the WorkspaceProvider: every API call carries the workspace it was made in (settings and connections are per workspace). */
+export function setApiWorkspace(id: string) {
+  activeWorkspace = id;
+}
+
+function withWorkspace(url: string): string {
+  if (!activeWorkspace || !url.startsWith("/api/") || /[?&]workspace=/.test(url)) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}workspace=${activeWorkspace}`;
+}
+
 export async function api<T = unknown>(url: string, init?: RequestInit & { json?: unknown }): Promise<T> {
   const { json, ...rest } = init ?? {};
-  const res = await fetch(url, {
+  const res = await fetch(withWorkspace(url), {
     ...rest,
     headers: { ...(json !== undefined ? { "Content-Type": "application/json" } : {}), ...rest.headers },
     body: json !== undefined ? JSON.stringify(json) : rest.body,
