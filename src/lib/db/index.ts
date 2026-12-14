@@ -15,10 +15,14 @@ function resolveDbUrl(): string {
   return url;
 }
 
-const globalForPrisma = globalThis as unknown as { __spechubPrisma?: PrismaClient };
+const globalForPrisma = globalThis as unknown as { __spechubPrisma?: { $disconnect(): Promise<void> } };
+
+// The dev cache survives hot reloads. After `prisma generate` the reloaded module brings a new PrismaClient class,
+// and a client built from the old one would reject the new fields ("Unknown argument …"), so it is replaced.
+const cached = globalForPrisma.__spechubPrisma;
+if (cached && !(cached instanceof PrismaClient)) void cached.$disconnect().catch(() => {});
 
 export const db: PrismaClient =
-  globalForPrisma.__spechubPrisma ??
-  new PrismaClient({ adapter: new PrismaBetterSqlite3({ url: resolveDbUrl() }) });
+  cached instanceof PrismaClient ? cached : new PrismaClient({ adapter: new PrismaBetterSqlite3({ url: resolveDbUrl() }) });
 
 if (process.env.NODE_ENV !== "production") globalForPrisma.__spechubPrisma = db;
