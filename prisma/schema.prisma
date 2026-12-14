@@ -50,6 +50,12 @@ model Settings {
   implReview           Boolean @default(true) // fresh-context spec review pass after implementing
   implAutoPush         Boolean @default(true) // push automatically when all checks pass
 
+  // Code review agent (pull/merge requests; always Claude Agent SDK, read-only)
+  reviewModel          String? // default: claude-opus-5-5
+  reviewThinkingLevel  String? // default: high
+  reviewSkill          String? // default skill name (see reviewSkillDirs + bundled skills/)
+  reviewSkillDirs      String? // extra skill directories, one per line (e.g. ~/.claude/skills)
+
   updatedAt DateTime @updatedAt
 }
 
@@ -194,4 +200,86 @@ model AgentRun {
   specChange SpecChange @relation(fields: [specChangeId], references: [id], onDelete: Cascade)
 
   @@index([specChangeId, startedAt])
+}
+
+/// One agent review of a pull/merge request. The PR/MR itself is not persisted – it is always loaded live.
+model CodeReview {
+  id           String  @id @default(cuid())
+  provider     String // "github" | "gitlab"
+  repository   String // GitHub: owner/repo · GitLab: group/(subgroup/)project
+  number       Int // PR number / MR iid
+  title        String
+  url          String
+  author       String?
+  sourceBranch String
+  targetBranch String
+  headSha      String // reviewed head commit
+  baseSha      String // diff base (merge base)
+  startSha     String? // GitLab diff_refs.start_sha (target branch head when the diff was computed)
+  skill        String // review skill the agent followed
+  model        String?
+  autoPublish  Boolean @default(false) // publish comments + summary to the PR/MR when the review is done
+
+  // Follow-up review: builds on an earlier review of the same PR/MR (null = independent review)
+  previousReviewId String?
+  previousHeadSha  String? // head reviewed last time – the agent sees `git diff review-previous HEAD`
+  previousRating   Int?
+  priorJson        String? // JSON PriorFinding[]: findings of the previous review (+ replies on the PR/MR) and the agent's assessment
+
+  status       String  @default("RUNNING") // RUNNING | SUCCEEDED | FAILED | CANCELLED
+  summary      String? // executive summary (Markdown)
+  rating       Int? // 1–10
+  verdict      String? // APPROVE | APPROVE_WITH_COMMENTS | CHANGES_REQUESTED | NEEDS_HUMAN_REVIEW
+  ratingReason String?
+  diffJson     String? // changed files with patches at review time
+  error        String?
+  costUsd      Float?
+  summaryUrl   String? // summary note published to the PR/MR
+  summaryPublishedAt DateTime?
+
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+
+  comments ReviewComment[]
+
+  @@index([provider, repository, number, startedAt])
+}
+
+/// A finding of a review, anchored to a line of the diff.
+model ReviewComment {
+  id           String    @id @default(cuid())
+  reviewId     String
+  path         String // file path in the new version
+  oldPath      String? // file path in the old version (renames)
+  line         Int // line number on `side`
+  startLine    Int? // first line of a multi-line comment
+  side         String    @default("new") // "new" (added/context line) | "old" (removed line)
+  severity     String // blocker | major | minor | nit | praise | question
+  title        String
+  body         String // Markdown
+  suggestion   String? // replacement code for line(s) startLine..line
+  status       String    @default("DRAFT") // DRAFT | PUBLISHED | DISCARDED
+  source       String    @default("agent") // agent | manual (added by the human reviewer in the diff)
+  remoteUrl    String?
+  publishError String?
+  publishedAt  DateTime?
+  createdAt    DateTime  @default(now())
+
+  review CodeReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  @@index([reviewId])
+}
+
+/// A pull/merge request of someone else that I reviewed: comments sent and/or approved at `headSha`. While the head is unchanged the
+/// request waits for the author (overview: "Pull request" column); new commits bring it back to "Review".
+model MrHandback {
+  id         String   @id @default(cuid())
+  provider   String
+  repository String
+  number     Int
+  headSha    String
+  approved   Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  @@index([provider, repository, number])
 }

@@ -129,3 +129,22 @@
     @apply font-sans;
   }
 }
+/* Brief highlight of the diff line / comment a link jumped to (see components/reviews/reveal.ts). */
+@keyframes diff-flash {
+  0%,
+  40% {
+    box-shadow: inset 0 0 0 9999px color-mix(in oklab, var(--color-amber-400) 35%, transparent);
+  }
+  100% {
+    box-shadow: inset 0 0 0 9999px transparent;
+  }
+}
+.diff-flash {
+  animation: diff-flash 1.6s ease-out;
+}
+tr.diff-flash {
+  animation: none;
+}
+tr.diff-flash > td {
+  animation: diff-flash 1.6s ease-out;
+}

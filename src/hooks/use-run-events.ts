@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 
 export type ClientRunEvent =
-  | { type: "run_start"; runId: string; kind: "GENERATE" | "REFINE" | "IMPLEMENT"; at: string }
+  | { type: "run_start"; runId: string; kind: "GENERATE" | "REFINE" | "IMPLEMENT" | "REVIEW"; at: string }
   | { type: "status"; message: string; at: string }
   | { type: "text"; delta: string }
   | { type: "thinking" }

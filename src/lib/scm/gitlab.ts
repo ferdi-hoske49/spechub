@@ -1,10 +1,23 @@
 import "server-only";
-import { AppError } from "@/lib/errors";
+import { AppError, RateLimitError, retryAtFrom } from "@/lib/errors";
 import type { GitlabConfig } from "@/lib/settings";
 import { nodeRequest } from "./http";
 import type { ScmProvider } from "./provider";
 import { branchMoved } from "./errors";
-import type { CommitFileChange, PullRequestInfo, ScmRepoInfo } from "./types";
+import { countChanges } from "@/lib/review/diff";
+import type {
+  CommitFileChange,
+  DiffCommentInput,
+  MergeRequestActivity,
+  MergeRequestDetail,
+  MergeRequestFile,
+  MergeRequestFilter,
+  MergeRequestRefs,
+  MergeRequestSummary,
+  MergeRequestThread,
+  PullRequestInfo,
+  ScmRepoInfo,
+} from "./types";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -68,6 +81,10 @@ export class GitLabProvider implements ScmProvider {
         detail = typeof b.message === "string" ? b.message : b.message ? JSON.stringify(b.message) : (b.error_description ?? b.error ?? "");
       } catch {
         /* ignore */
+      }
+      if (res.status === 429) {
+        const retryAt = retryAtFrom(res.headers);
+        throw new RateLimitError(`GitLab rate limit reached while ${opts.what} – SpecHub pauses GitLab requests until ${retryAt.toLocaleTimeString()}.`, retryAt);
       }
       if (res.status === 401) throw new AppError(`GitLab authentication failed while ${opts.what} (401). ${detail}`.trim(), 401);
       if (res.status === 403) {
@@ -192,12 +209,24 @@ export class GitLabProvider implements ScmProvider {
     return branches.map((b) => b.name as string).filter((n) => !prefix || n.startsWith(prefix));
   }
 
+  async searchBranches(fullName: string, text: string) {
+    const branches = await this.paginate(`/projects/${this.pid(fullName)}/repository/branches`, { search: text }, "searching branches", 200);
+    const needle = text.toLowerCase();
+    return branches.map((b) => b.name as string).filter((n) => n.toLowerCase().includes(needle));
+  }
+
   async branchHead(fullName: string, branch: string) {
     const b = await this.json("GET", `/projects/${this.pid(fullName)}/repository/branches/${encodeURIComponent(branch)}`, {
       what: `resolving branch ${branch}`,
       allow404: true,
     });
     return b?.commit?.id ?? null;
+  }
+
+  async mergeBase(fullName: string, a: string, b: string) {
+    const q = `refs[]=${encodeURIComponent(a)}&refs[]=${encodeURIComponent(b)}`;
+    const c = await this.json("GET", `/projects/${this.pid(fullName)}/repository/merge_base?${q}`, { what: "resolving the merge base", allow404: true }).catch(() => null);
+    return c?.id ?? null;
   }
 
   async downloadTarball(fullName: string, sha: string) {
@@ -290,15 +319,17 @@ export class GitLabProvider implements ScmProvider {
   }
 
   private toMr(m: any): PullRequestInfo {
-    return { url: m.web_url, number: m.iid, draft: !!(m.draft ?? m.work_in_progress) };
+    const state = m.state === "merged" ? "merged" : m.state === "opened" ? "open" : "closed";
+    return { url: m.web_url, number: m.iid, draft: !!(m.draft ?? m.work_in_progress), state };
   }
 
-  async findPullRequest(fullName: string, branch: string) {
+  async findPullRequest(fullName: string, branch: string, opts?: { anyState?: boolean }) {
     const list = await this.json<any[]>("GET", `/projects/${this.pid(fullName)}/merge_requests`, {
-      query: { source_branch: branch, state: "opened", per_page: 5 },
+      query: { source_branch: branch, state: opts?.anyState ? "all" : "opened", order_by: "updated_at", per_page: 20 },
       what: "looking up merge requests",
     });
-    return list?.[0] ? this.toMr(list[0]) : null;
+    const mrs = (list ?? []).map((m) => this.toMr(m));
+    return mrs.find((m) => m.state === "open") ?? (opts?.anyState ? mrs.find((m) => m.state === "merged") : undefined) ?? null;
   }
 
   async createPullRequest(fullName: string, opts: { branch: string; baseBranch: string; title: string; body: string; draft: boolean }) {
@@ -317,5 +348,184 @@ export class GitLabProvider implements ScmProvider {
 
   treeUrl(webUrl: string, ref: string, path?: string) {
     return `${webUrl}/-/tree/${encodeURI(ref)}${path ? `/${path}` : ""}`;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Code review                                                      */
+  /* ---------------------------------------------------------------- */
+
+  private toMrSummary(m: any): MergeRequestSummary {
+    // references.full = "group/sub/project!12"; web_url = https://host/group/sub/project/-/merge_requests/12
+    const fromRef = typeof m.references?.full === "string" ? m.references.full.replace(/!\d+$/, "") : "";
+    const fromUrl = String(m.web_url ?? "").replace(/^[a-z]+:\/\/[^/]+\//i, "").replace(/\/-\/merge_requests\/\d+.*$/, "");
+    return {
+      provider: "gitlab",
+      repository: fromRef || fromUrl,
+      number: m.iid,
+      title: m.title,
+      url: m.web_url,
+      author: m.author?.username ?? "",
+      draft: !!(m.draft ?? m.work_in_progress),
+      sourceBranch: m.source_branch ?? null,
+      targetBranch: m.target_branch ?? null,
+      createdAt: m.created_at,
+      updatedAt: m.updated_at,
+    };
+  }
+
+  async listMergeRequests(filter: MergeRequestFilter): Promise<MergeRequestSummary[]> {
+    let query: Query;
+    if (filter === "authored") {
+      query = { scope: "created_by_me", state: "opened", order_by: "updated_at" };
+    } else {
+      await this.whoami();
+      if (this.userId === null) {
+        throw new AppError('Listing merge requests waiting for your review needs your GitLab user id – grant the fine-grained token the user permission "User: Read" (section "User", not "Group and project").', 403);
+      }
+      query = { scope: "all", state: "opened", reviewer_id: this.userId, order_by: "updated_at" };
+    }
+    const list = await this.paginate("/merge_requests", query, "listing merge requests", 200);
+    return list.map((m) => this.toMrSummary(m));
+  }
+
+  private async mrJson(fullName: string, number: number) {
+    return this.json("GET", `/projects/${this.pid(fullName)}/merge_requests/${number}`, { what: `reading merge request !${number}` });
+  }
+
+  async getMergeRequest(fullName: string, number: number): Promise<MergeRequestDetail> {
+    const m = await this.mrJson(fullName, number);
+    const refs = m.diff_refs ?? {};
+    if (!refs.head_sha || !refs.base_sha) {
+      throw new AppError(`GitLab has not computed the diff of merge request !${number} yet – try again in a moment.`, 409);
+    }
+    return {
+      ...this.toMrSummary(m),
+      repository: fullName,
+      sourceBranch: m.source_branch,
+      targetBranch: m.target_branch,
+      description: m.description ?? "",
+      state: m.state,
+      headSha: refs.head_sha,
+      baseSha: refs.base_sha,
+      startSha: refs.start_sha ?? null,
+      reviewers: (m.reviewers ?? []).map((r: any) => r.username),
+    };
+  }
+
+  async getMergeRequestFiles(fullName: string, number: number): Promise<MergeRequestFile[]> {
+    const pid = this.pid(fullName);
+    // /diffs (GitLab ≥ 15.7, paginated); older instances only have /changes.
+    let diffs: any[] = await this.paginate(`/projects/${pid}/merge_requests/${number}/diffs`, {}, "reading the merge request diff", 3000);
+    if (!diffs.length) {
+      const changes = await this.json("GET", `/projects/${pid}/merge_requests/${number}/changes`, { what: "reading the merge request changes", allow404: true });
+      diffs = changes?.changes ?? [];
+    }
+    return diffs.map((d) => {
+      const patch = typeof d.diff === "string" && d.diff && !d.too_large ? d.diff : null;
+      return {
+        path: d.new_path,
+        oldPath: d.old_path ?? d.new_path,
+        status: d.new_file ? "added" : d.deleted_file ? "deleted" : d.renamed_file ? "renamed" : "modified",
+        ...countChanges(patch),
+        patch,
+      };
+    });
+  }
+
+  async createDiffComment(fullName: string, number: number, refs: MergeRequestRefs, c: DiffCommentInput) {
+    // Added lines: new_line only · removed lines: old_line only · unchanged (context) lines: both.
+    const position: Record<string, unknown> = {
+      position_type: "text",
+      base_sha: refs.baseSha,
+      start_sha: refs.startSha ?? refs.baseSha,
+      head_sha: refs.headSha,
+      old_path: c.oldPath,
+      new_path: c.path,
+      ...(c.newLine !== null ? { new_line: c.newLine } : {}),
+      ...(c.oldLine !== null ? { old_line: c.oldLine } : {}),
+    };
+    try {
+      const d = await this.json("POST", `/projects/${this.pid(fullName)}/merge_requests/${number}/discussions`, {
+        body: { body: c.body, position },
+        what: "creating a diff comment",
+      });
+      const noteId = d?.notes?.[0]?.id;
+      return { url: noteId ? `${refs.url}#note_${noteId}` : null };
+    } catch (err) {
+      const e = err as any;
+      if (e.gitlabStatus === 400) throw new AppError(`GitLab rejected the diff comment on ${c.path}:${c.newLine ?? c.oldLine} (not part of the diff?): ${e.gitlabMessage ?? ""}`, 422);
+      throw err;
+    }
+  }
+
+  async listMergeRequestThreads(fullName: string, number: number, mrUrl: string): Promise<MergeRequestThread[]> {
+    const list = await this.paginate(`/projects/${this.pid(fullName)}/merge_requests/${number}/discussions`, {}, "reading the merge request discussions");
+    const out: MergeRequestThread[] = [];
+    for (const d of list) {
+      const notes = (d.notes ?? []).filter((n: any) => !n.system);
+      if (!notes.length) continue;
+      const pos = notes[0].position;
+      out.push({
+        id: String(d.id),
+        path: pos?.new_path ?? pos?.old_path ?? null,
+        line: pos?.new_line ?? pos?.old_line ?? null,
+        side: pos ? (pos.new_line != null ? "new" : pos.old_line != null ? "old" : null) : null,
+        positionHeadSha: pos?.head_sha ?? null,
+        resolved: notes[0].resolvable ? !!notes[0].resolved : null,
+        notes: notes.map((n: any) => ({ id: String(n.id), author: n.author?.username ?? "", body: n.body ?? "", createdAt: n.created_at ?? "", url: `${mrUrl}#note_${n.id}` })),
+      });
+    }
+    return out;
+  }
+
+  async resolveMergeRequestThread(fullName: string, number: number, threadId: string, resolved: boolean) {
+    try {
+      await this.json("PUT", `/projects/${this.pid(fullName)}/merge_requests/${number}/discussions/${encodeURIComponent(threadId)}`, {
+        query: { resolved: String(resolved) },
+        what: `${resolved ? "resolving" : "reopening"} a thread of merge request !${number}`,
+      });
+    } catch (err) {
+      const status = (err as { gitlabStatus?: number }).gitlabStatus;
+      if (status === 400 || status === 403 || status === 405) {
+        throw new AppError(`GitLab cannot ${resolved ? "resolve" : "reopen"} this thread: ${(err as { gitlabMessage?: string }).gitlabMessage || (err as Error).message}`, 422);
+      }
+      throw err;
+    }
+  }
+
+  async getMergeRequestActivity(fullName: string, number: number): Promise<MergeRequestActivity> {
+    const pid = this.pid(fullName);
+    // Approvals carry no time – GitLab resets them on push when the project is configured to.
+    const approvals = await this.json("GET", `/projects/${pid}/merge_requests/${number}/approvals`, { what: `reading the approvals of merge request !${number}`, allow404: true }).catch(() => null);
+    // Diff versions, newest first. GitLab also adds one when the target branch moves (same head) – only a new head is a push.
+    const versions = await this.json<any[]>("GET", `/projects/${pid}/merge_requests/${number}/versions`, { query: { per_page: 100 }, what: `reading the versions of merge request !${number}`, allow404: true }).catch(() => null);
+    const list = versions ?? [];
+    const pushed = list.find((v, i) => i === list.length - 1 || v.head_commit_sha !== list[i + 1].head_commit_sha);
+    return {
+      reviews: ((approvals?.approved_by ?? []) as any[])
+        .map((a) => ({ user: String(a.user?.username ?? ""), state: "approved" as const, at: null }))
+        .filter((r) => r.user),
+      lastPushAt: pushed?.created_at ?? null,
+    };
+  }
+
+  async approveMergeRequest(fullName: string, number: number, headSha: string) {
+    await this.json("POST", `/projects/${this.pid(fullName)}/merge_requests/${number}/approve`, { body: { sha: headSha }, what: `approving merge request !${number}` });
+  }
+
+  async mergeMergeRequest(fullName: string, number: number, headSha: string) {
+    try {
+      const m = await this.json("PUT", `/projects/${this.pid(fullName)}/merge_requests/${number}/merge`, { body: { sha: headSha }, what: `merging merge request !${number}` });
+      return { url: m?.web_url ?? null };
+    } catch (err) {
+      const status = (err as { gitlabStatus?: number }).gitlabStatus;
+      if (status === 405 || status === 406 || status === 409) throw new AppError(`GitLab cannot merge merge request !${number}: ${(err as { gitlabMessage?: string }).gitlabMessage || (err as Error).message}`, 409);
+      throw err;
+    }
+  }
+
+  async createMergeRequestNote(fullName: string, number: number, refs: MergeRequestRefs, body: string) {
+    const n = await this.json("POST", `/projects/${this.pid(fullName)}/merge_requests/${number}/notes`, { body: { body }, what: "commenting on the merge request" });
+    return { url: n?.id ? `${refs.url}#note_${n.id}` : null };
   }
 }

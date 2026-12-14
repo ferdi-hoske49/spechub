@@ -2,7 +2,7 @@ import "server-only";
 
 /** Events streamed to the browser via SSE while an agent run is active. */
 export type RunEvent =
-  | { type: "run_start"; runId: string; kind: "GENERATE" | "REFINE" | "IMPLEMENT"; at: string }
+  | { type: "run_start"; runId: string; kind: "GENERATE" | "REFINE" | "IMPLEMENT" | "REVIEW"; at: string }
   | { type: "status"; message: string; at: string }
   | { type: "text"; delta: string }
   | { type: "thinking" }

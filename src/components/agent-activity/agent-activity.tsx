@@ -23,6 +23,10 @@ import {
   ListChecks,
   Package,
   AlertTriangle,
+  GitPullRequest,
+  MessageSquarePlus,
+  Star,
+  History,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ClientRunEvent } from "@/hooks/use-run-events";
@@ -50,6 +54,14 @@ const TOOL_ICON: Record<string, typeof Brain> = {
   Task: Bot,
   run_checks: FlaskConical,
   task_progress: ListChecks,
+  // Code review runs
+  get_merge_request: GitPullRequest,
+  add_review_comment: MessageSquarePlus,
+  list_review_comments: ListChecks,
+  delete_review_comment: Trash2,
+  submit_review: Star,
+  get_previous_review: History,
+  assess_previous_finding: ListChecks,
 };
 
 const STAGE_LABEL: Record<string, string> = { setup: "setup", baseline: "baseline", gate: "gate", agent: "check" };
