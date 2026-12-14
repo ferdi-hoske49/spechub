@@ -10,24 +10,26 @@ import {
   publishBranch,
   readRemoteDirectory,
   repoKeyOf,
-  sameRepo,
+  requireBranchHead,
   scmFor,
   SCM_LABEL,
   type ExistingDetection,
+  type PullRequestInfo,
   type RepoKey,
   type ScmKind,
 } from "@/lib/scm";
-import { DEFAULT_OPENSPEC_CONFIG, defaultChangeMeta, removeSandbox, type ValidationResult } from "@/lib/openspec/cli";
-import { getClaudeAgentConfig, getLlmConfig } from "@/lib/settings";
+import { removeSandbox, type ValidationResult } from "@/lib/openspec/cli";
+import { openspecSetupFiles } from "@/lib/openspec/schema";
+import { getLlmConfig } from "@/lib/settings";
 import { getProject, pickRepository } from "@/lib/projects";
 import { runRegistry } from "@/lib/agent/events";
 import { combineValidation, executeRun, validateChangeRepos } from "@/lib/agent/runtime";
-import { executeImplementation, pushRepo } from "@/lib/impl/runtime";
-import { resolveCommands } from "@/lib/impl/checks";
-import { fileDiff, findImplWorkspaces, localLog, removeRepoWorkspace, removeWorkspace, workspaceState } from "@/lib/impl/workspace";
+import { syncJiraStatusLater } from "@/lib/jira/sync";
+import { removeWorkspace } from "@/lib/impl/workspace";
 import { artifactRepoKeys, listArtifacts, undoRun, writeArtifact } from "./artifacts";
-import { changeRepoKey, changeRepoRef, ensureChangeRepo, listChangeRepos, parseJson, pruneChangeRepos, specRepos, type ChangeRepo } from "./repos";
-import type { ChangeRepoView, CheckResultView, ImplStatus, RepoImplementationView, RepoScope, SpecChangeView } from "./types";
+import { repoTasks } from "@/lib/local/repos";
+import { changeRepoKey, changeRepoRef, ensureChangeRepo, listChangeRepos, pruneChangeRepos, specRepos } from "./repos";
+import type { ChangeRepoView, RepoScope, SpecChangeView } from "./types";
 
 /* ------------------------------------------------------------------ */
 /* Naming                                                              */
@@ -78,15 +80,7 @@ function changeProvider(change: { repoProvider: string }): ScmKind {
 }
 
 /** Marks runs that were interrupted (e.g. by a server restart) as failed. */
-async function recoverStale(change: { id: string; status: string; implStatus: string | null }) {
-  if (change.implStatus === "RUNNING" && !runRegistry.isActive(change.id)) {
-    await db.agentRun.updateMany({
-      where: { specChangeId: change.id, status: "RUNNING" },
-      data: { status: "FAILED", error: "Interrupted (server restarted).", finishedAt: new Date() },
-    });
-    await db.specChange.update({ where: { id: change.id }, data: { implStatus: "FAILED", implError: "The implementation run was interrupted (server restarted). The workspace is kept – continue with “Implement”." } });
-    return true;
-  }
+async function recoverStale(change: { id: string; status: string }) {
   if (change.status !== "GENERATING" || runRegistry.isActive(change.id)) return false;
   const artifacts = await listArtifacts(change.id);
   await db.agentRun.updateMany({
@@ -108,41 +102,14 @@ export async function findChange(projectId: string, issueKey: string) {
   return change;
 }
 
-function checksOf(json: string | null): CheckResultView[] | null {
-  return parseJson<CheckResultView[] | null>(json, null);
-}
-
-async function implView(row: ChangeRepo, dir: string | undefined, configured: { setupCommand?: string | null; checkCommands?: string | null } | null): Promise<RepoImplementationView> {
-  const state = dir ? await workspaceState(dir).catch(() => null) : null;
-  const commands = dir && state?.exists ? await resolveCommands(dir, configured ?? {}).catch(() => null) : null;
-  return {
-    workspace: !!state?.exists,
-    dirty: !!state?.dirty,
-    unpushed: state?.unpushed ?? 0,
-    commits: dir && state?.exists ? await localLog(dir, 20).catch(() => []) : [],
-    pushedAt: row.pushedAt?.toISOString() ?? null,
-    checks: checksOf(row.checksJson),
-    baseline: checksOf(row.baselineJson),
-    tasks: parseJson(row.tasksJson, null),
-    diff: parseJson(row.diffJson, null),
-    mrUrl: row.mrUrl,
-    mrNumber: row.mrNumber,
-    setup: commands?.setup ?? null,
-    commands: commands?.checks ?? [],
-    subprojects: commands?.subprojects.map((s) => s.path) ?? [],
-  };
-}
-
 export async function getChangeView(projectId: string, issueKey: string): Promise<SpecChangeView | null> {
   const change = await findChange(projectId, issueKey);
   if (!change) return null;
   const primary: RepoKey = { provider: changeProvider(change), fullName: change.repository };
-  const [artifacts, runs, rows, workspaces, projectRepos] = await Promise.all([
+  const [artifacts, runs, rows] = await Promise.all([
     listArtifacts(change.id),
     db.agentRun.findMany({ where: { specChangeId: change.id }, orderBy: { startedAt: "desc" }, take: 15 }),
     listChangeRepos(change.id, primary),
-    findImplWorkspaces(change.id),
-    db.projectRepository.findMany({ where: { projectId } }),
   ]);
   const lastRunChanges = change.lastRunId ? (runs.find((r) => r.id === change.lastRunId)?.changesJson ?? null) : null;
   const nameOfKey = (key: string) => rows.find((r) => changeRepoKey(r) === key)?.fullName ?? key.slice(key.indexOf(":") + 1);
@@ -151,7 +118,6 @@ export async function getChangeView(projectId: string, issueKey: string): Promis
     const key = changeRepoKey(r);
     const count = artifacts.filter((a) => a.repoKey === key).length;
     if (!count && !r.branch) continue;
-    const configured = projectRepos.find((x) => sameRepo(changeRepoRef(x), changeRepoRef(r))) ?? null;
     repoViews.push({
       key,
       provider: changeRepoRef(r).provider,
@@ -166,7 +132,8 @@ export async function getChangeView(projectId: string, issueKey: string): Promis
       plannedBranch: r.branch ?? deriveBranchName(change.issueKey, change.changeId),
       publishedCommitSha: r.publishedCommitSha,
       publishedAt: r.publishedAt?.toISOString() ?? null,
-      impl: await implView(r, workspaces.get(r.fullName.toLowerCase()), configured),
+      mrUrl: r.mrUrl,
+      mrNumber: r.mrNumber,
     });
   }
   const active = runRegistry.isActive(change.id);
@@ -193,7 +160,7 @@ export async function getChangeView(projectId: string, issueKey: string): Promis
     validation: change.validationJson ? (JSON.parse(change.validationJson) as ValidationResult) : null,
     canUndo: !!change.lastRunId && change.status !== "PUBLISHED" && change.status !== "GENERATING",
     running: active,
-    runningKind: (runningRun?.kind as SpecChangeView["runningKind"]) ?? (active ? (change.implStatus === "RUNNING" ? "IMPLEMENT" : "GENERATE") : null),
+    runningKind: (runningRun?.kind as SpecChangeView["runningKind"]) ?? (active ? "GENERATE" : null),
     lastRunChanges: lastRunChanges ? JSON.parse(lastRunChanges) : [],
     artifacts: artifacts.map((a) => ({
       repoKey: a.repoKey,
@@ -205,11 +172,9 @@ export async function getChangeView(projectId: string, issueKey: string): Promis
       updatedAt: a.updatedAt.toISOString(),
     })),
     repos: repoViews,
-    implStatus: (change.implStatus as ImplStatus | null) ?? null,
-    implError: change.implError,
     runs: runs.map((r) => ({
       id: r.id,
-      kind: r.kind as "GENERATE" | "REFINE" | "IMPLEMENT",
+      kind: r.kind as "GENERATE" | "REFINE",
       instruction: r.instruction,
       status: r.status,
       summary: r.summary,
@@ -233,7 +198,6 @@ export async function listChangeSummaries(projectId: string) {
     result.push({
       issueKey: current.issueKey,
       status: current.status,
-      implStatus: current.implStatus,
       changeId: current.changeId,
       repoProvider: changeProvider(current),
       repository: current.repository,
@@ -243,6 +207,17 @@ export async function listChangeSummaries(projectId: string) {
     });
   }
   return result;
+}
+
+/** Changes of a project with their repositories and run state – input of the pipeline overview. */
+export async function listChangesForOverview(projectId: string) {
+  const changes = await db.specChange.findMany({ where: { projectId }, include: { repos: true }, orderBy: { updatedAt: "desc" } });
+  return Promise.all(
+    changes.map(async (c) => {
+      const current = (await recoverStale(c)) ? ((await db.specChange.findUnique({ where: { id: c.id }, include: { repos: true } })) ?? c) : c;
+      return { ...current, running: runRegistry.isActive(current.id) };
+    }),
+  );
 }
 
 /** Scans all repositories of the project for specs / branches that belong to the ticket. */
@@ -439,16 +414,15 @@ export async function publishChange(projectId: string, issueKey: string) {
       const scm = await scmFor(changeRepoRef(r).provider);
       const artifacts = await listArtifacts(change.id, changeRepoKey(r));
       const files = artifacts.map((a) => ({ path: `openspec/changes/${change.changeId}/${a.filePath}`, content: a.content }));
-      if (!artifacts.some((a) => a.filePath === ".openspec.yaml")) {
-        files.push({ path: `openspec/changes/${change.changeId}/.openspec.yaml`, content: defaultChangeMeta() });
-      }
+      const changeMeta = artifacts.find((a) => a.filePath === ".openspec.yaml")?.content ?? null;
       const siblings = rows.filter((x) => x !== r).map((x) => x.fullName);
       const result = await publishBranch(scm, r.fullName, {
         baseBranch: r.baseBranch || "main",
         branch,
         message: `docs(spec): add OpenSpec for ${change.issueKey}\n\nOpenSpec change: openspec/changes/${change.changeId}${siblings.length ? `\nRelated changes: ${siblings.join(", ")}` : ""}\nGenerated with SpecHub.`,
         files,
-        ensureOpenspecConfig: DEFAULT_OPENSPEC_CONFIG,
+        // config.yaml, .openspec.yaml and SpecHub's OpenSpec schema, as far as the repository lacks them
+        setupFiles: (read) => openspecSetupFiles({ changeId: change.changeId, changeMeta, read }),
       });
       await db.changeRepo.update({
         where: { id: r.id },
@@ -480,6 +454,7 @@ export async function publishChange(projectId: string, issueKey: string) {
       error: null,
     },
   });
+  syncJiraStatusLater(change.id, "inprogress"); // specs are published → the ticket is in Implement
   return { branch: primaryResult.branch, branchUrl: primaryResult.branchUrl, branches: results };
 }
 
@@ -494,48 +469,156 @@ export async function importExisting(
   if (existing) throw new AppError("This ticket already has specs in SpecHub. Discard them first.", 409);
 
   const target = pickRepository(await getProject(projectId), { provider: source.provider ?? undefined, fullName: source.repository ?? undefined });
-  const scm = await scmFor(target.provider);
   if (!/^openspec\/changes\/(archive\/)?[^/]+$/.test(source.path)) throw new AppError("Invalid spec path.");
+  if (source.ref !== target.baseBranch) {
+    // Specs on a ticket branch: the work is under way – adopt the branch (and its pull/merge request) as a published change.
+    const scm = await scmFor(target.provider);
+    const pr = await scm.findPullRequest(target.fullName, source.ref, { anyState: true }).catch(() => null);
+    return createAdoptedChange(projectId, key, [{ repo: target, branch: source.ref, specPath: source.path, mr: pr }]);
+  }
+
+  const scm = await scmFor(target.provider);
   const { files, headSha } = await readRemoteDirectory(scm, target.fullName, source.ref, source.path);
   if (!files.length) throw new AppError(`No files found in ${source.path}@${source.ref}.`, 404);
 
   const jira = await JiraClient.fromSettings();
   const ticket = await jira.getIssue(key);
   const folder = source.path.split("/").pop()!;
-  const changeId = folder.replace(/^\d{4}-\d{2}-\d{2}-/, "");
-  const isFeatureBranch = source.ref !== target.baseBranch;
-  const { webUrl } = await scm.getRepo(target.fullName);
-
   const change = await db.specChange.create({
     data: {
       projectId,
       jiraIssueId: ticket.id,
       issueKey: key,
-      changeId,
-      status: isFeatureBranch ? "PUBLISHED" : "DRAFT",
+      changeId: folder.replace(/^\d{4}-\d{2}-\d{2}-/, ""),
+      status: "DRAFT",
       repoProvider: target.provider,
       repository: target.fullName,
       baseBranch: target.baseBranch,
-      baseCommitSha: isFeatureBranch ? null : headSha,
-      branch: isFeatureBranch ? source.ref : null,
-      branchUrl: isFeatureBranch ? scm.treeUrl(webUrl, source.ref) : null,
-      publishedCommitSha: isFeatureBranch ? headSha : null,
-      publishedAt: isFeatureBranch ? new Date() : null,
+      baseCommitSha: headSha,
     },
   });
-  const row = await ensureChangeRepo(change.id, { provider: target.provider, fullName: target.fullName, baseBranch: target.baseBranch, baseCommitSha: isFeatureBranch ? null : headSha });
-  if (isFeatureBranch) {
-    await db.changeRepo.update({
-      where: { id: row.id },
-      data: { branch: source.ref, branchUrl: scm.treeUrl(webUrl, source.ref), publishedCommitSha: headSha, publishedAt: new Date() },
-    });
-  }
+  await ensureChangeRepo(change.id, { provider: target.provider, fullName: target.fullName, baseBranch: target.baseBranch, baseCommitSha: headSha });
   const repoKey = repoKeyOf(target);
   for (const f of files) {
     if (f.path.endsWith(".md") || f.path === ".openspec.yaml") await writeArtifact(change.id, repoKey, null, f.path, f.content);
   }
-  if (!isFeatureBranch) await validateChange(projectId, key).catch(() => null);
+  await validateChange(projectId, key).catch(() => null);
   return change.id;
+}
+
+/** One repository of a ticket whose work started outside SpecHub: its ticket branch, the specs on it (if any) and its pull/merge request. */
+interface AdoptPick {
+  repo: RepoKey & { baseBranch: string };
+  branch: string;
+  /** openspec/changes/<id> on the branch; null = the branch carries no specs of the ticket. */
+  specPath: string | null;
+  mr: PullRequestInfo | null;
+}
+
+/**
+ * Records work that was started outside SpecHub as a published change: one feature branch per repository (with the specs found on
+ * it and its open or merged pull/merge request). The first pick with specs is the primary repository; its folder names the change.
+ */
+async function createAdoptedChange(projectId: string, issueKey: string, picks: AdoptPick[]): Promise<string> {
+  const primary = picks.find((p) => p.specPath);
+  if (!primary) throw new AppError("No OpenSpec change found on the ticket branches.", 404);
+  const changeId = primary.specPath!.split("/").pop()!.replace(/^\d{4}-\d{2}-\d{2}-/, "");
+
+  const loaded = await Promise.all(
+    picks.map(async (p) => {
+      const scm = await scmFor(p.repo.provider);
+      const head = await requireBranchHead(scm, p.repo.fullName, p.branch);
+      // Only the change of the primary folder is tracked (tasks, MR description); other repositories need the same folder name.
+      const sameChange = p.specPath && p.specPath.split("/").pop()!.replace(/^\d{4}-\d{2}-\d{2}-/, "") === changeId;
+      const files = sameChange ? (await readRemoteDirectory(scm, p.repo.fullName, p.branch, p.specPath!)).files : [];
+      const { webUrl } = await scm.getRepo(p.repo.fullName);
+      return { ...p, head, files, branchUrl: scm.treeUrl(webUrl, p.branch) };
+    }),
+  );
+  const main = loaded.find((l) => l.files.length);
+  if (!main) throw new AppError(`No files found in ${primary.specPath}@${primary.branch}.`, 404);
+
+  const ticket = await (await JiraClient.fromSettings()).getIssue(issueKey);
+  const now = new Date();
+  const change = await db.specChange.create({
+    data: {
+      projectId,
+      jiraIssueId: ticket.id,
+      issueKey,
+      changeId,
+      status: "PUBLISHED",
+      repoProvider: main.repo.provider,
+      repository: main.repo.fullName,
+      baseBranch: main.repo.baseBranch,
+      branch: main.branch,
+      branchUrl: main.branchUrl,
+      publishedCommitSha: main.head,
+      publishedAt: now,
+    },
+  });
+  for (const l of loaded) {
+    const row = await ensureChangeRepo(change.id, { provider: l.repo.provider, fullName: l.repo.fullName, baseBranch: l.repo.baseBranch });
+    await db.changeRepo.update({
+      where: { id: row.id },
+      data: { branch: l.branch, branchUrl: l.branchUrl, publishedCommitSha: l.head, publishedAt: now, mrUrl: l.mr?.url ?? null, mrNumber: l.mr?.number ?? null },
+    });
+    const repoKey = repoKeyOf(l.repo);
+    for (const f of l.files) {
+      if (f.path.endsWith(".md") || f.path === ".openspec.yaml") await writeArtifact(change.id, repoKey, null, f.path, f.content);
+    }
+  }
+  return change.id;
+}
+
+export type AdoptResult =
+  | { adopted: true; id: string; changeId: string; branches: { repository: string; branch: string; mr: string | null }[] }
+  | { adopted: false; reason: "exists" | "nothing" | "no-specs" | "ambiguous"; message: string };
+
+/**
+ * Takes over a ticket that was started without SpecHub: finds its branches (ticket key in the name) in all project repositories,
+ * the OpenSpec change on them and their pull/merge requests, and records it as a published change – the overview then places it
+ * by task progress and pull/merge request like any other change. Never writes to the repositories.
+ */
+export async function adoptExisting(projectId: string, issueKey: string): Promise<AdoptResult> {
+  const key = issueKey.toUpperCase();
+  if (await findChange(projectId, key)) return { adopted: false, reason: "exists", message: "This ticket already has specs in SpecHub." };
+  const project = await getProject(projectId);
+  const detection = await detectExistingForTicket(projectId, key);
+  if (!detection.branches.length) return { adopted: false, reason: "nothing", message: `No branch with ${key} in its name in the project repositories.` };
+
+  const picks: AdoptPick[] = [];
+  for (const r of project.repositories) {
+    const branches = detection.branches.filter((b) => b.provider === r.provider && b.repository === r.fullName);
+    if (!branches.length) continue;
+    const withSpecs = (b: (typeof branches)[number]) => detection.specs.filter((s) => s.source === "branch" && !s.archived && s.provider === b.provider && s.repository === b.repository && s.ref === b.name);
+    // Prefer the branch with specs, then the one with an open / merged request.
+    const ranked = [...branches].sort((a, b) => Number(!!withSpecs(b).length) - Number(!!withSpecs(a).length) || Number(!!b.mr) - Number(!!a.mr));
+    const b = ranked[0];
+    const specs = withSpecs(b);
+    // Several new changes on one branch: the one named after the ticket, else it is not clear which one to follow.
+    const named = specs.filter((s) => s.matchedBy === "name");
+    const spec = specs.length === 1 ? specs[0] : named.length === 1 ? named[0] : null;
+    if (specs.length > 1 && !spec) {
+      return { adopted: false, reason: "ambiguous", message: `${b.name} in ${r.fullName} carries ${specs.length} OpenSpec changes (${specs.map((s) => s.changeId).join(", ")}) – import the right one by hand.` };
+    }
+    picks.push({
+      repo: { provider: r.provider, fullName: r.fullName, baseBranch: r.baseBranch },
+      branch: b.name,
+      specPath: spec?.path ?? null,
+      mr: b.mr ? { number: b.mr.number, url: b.mr.url, draft: b.mr.draft, state: b.mr.state } : null,
+    });
+  }
+  if (!picks.some((p) => p.specPath)) {
+    return { adopted: false, reason: "no-specs", message: `${picks.map((p) => p.branch).join(", ")} ha${picks.length === 1 ? "s" : "ve"} no OpenSpec change.` };
+  }
+  const id = await createAdoptedChange(projectId, key, picks);
+  const change = await db.specChange.findUniqueOrThrow({ where: { id } });
+  return {
+    adopted: true,
+    id,
+    changeId: change.changeId,
+    branches: picks.map((p) => ({ repository: p.repo.fullName, branch: p.branch, mr: p.mr?.url ?? null })),
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -547,46 +630,6 @@ async function requirePublished(projectId: string, issueKey: string) {
   const rows = (await specRepos(change.id)).filter((r) => r.branch);
   if (!rows.length) throw new AppError("Create the feature branch first – the implementation works on the published branch.", 409);
   return { change, rows };
-}
-
-/**
- * Starts an implementation run (Claude Code via the Agent SDK) on the feature branch(es).
- * Without instruction it implements (or continues) the open tasks; with instruction it applies a follow-up change request.
- */
-export async function startImplementation(projectId: string, issueKey: string, instruction?: string) {
-  const text = instruction?.trim() ?? "";
-  if (text.length > 10_000) throw new AppError("The change request is too long (max 10,000 characters).");
-  await getClaudeAgentConfig(); // implementation always uses the Claude Agent SDK – fail fast without credentials
-  const { change } = await requirePublished(projectId, issueKey);
-  const run = await db.agentRun.create({ data: { specChangeId: change.id, kind: "IMPLEMENT", instruction: text || null } });
-  const controller = new AbortController();
-  runRegistry.start(change.id, run.id, () => controller.abort());
-  await db.specChange.update({ where: { id: change.id }, data: { implStatus: "RUNNING", implError: null } });
-  void executeImplementation({ specChangeId: change.id, runId: run.id, instruction: text || undefined, signal: controller.signal });
-  return run.id;
-}
-
-async function implWorkspaces(change: { id: string }, rows: ChangeRepo[]) {
-  const dirs = await findImplWorkspaces(change.id);
-  return rows
-    .map((row) => ({ row, dir: dirs.get(row.fullName.toLowerCase()) }))
-    .filter((x): x is { row: ChangeRepo; dir: string } => !!x.dir);
-}
-
-/** Pushes all unpushed local commits (e.g. after a run whose checks failed). */
-export async function pushImplementation(projectId: string, issueKey: string) {
-  const { change, rows } = await requirePublished(projectId, issueKey);
-  const results: { repository: string; pushed: number; skipped: string[] }[] = [];
-  for (const { row, dir } of await implWorkspaces(change, rows)) {
-    const state = await workspaceState(dir);
-    if (state.dirty) throw new AppError(`${row.fullName}: the workspace has uncommitted changes – run the agent again or reset the workspace.`, 409);
-    if (!state.unpushed) continue;
-    const scm = await scmFor(changeRepoRef(row).provider);
-    const res = await pushRepo({ row, scm, dir });
-    results.push({ repository: row.fullName, pushed: res.pushed, skipped: res.skipped });
-  }
-  if (!results.length) throw new AppError("Nothing to push.", 409);
-  return { results };
 }
 
 /** Opens a draft pull/merge request per repository (or returns the existing one). */
@@ -603,8 +646,7 @@ export async function createMergeRequests(projectId: string, issueKey: string) {
       const proposal = (await listArtifacts(change.id, changeRepoKey(row))).find((a) => a.filePath === "proposal.md")?.content ?? "";
       const why = proposal.match(/##\s+Why\s*\n([\s\S]*?)(\n##\s|$)/)?.[1]?.trim();
       const what = proposal.match(/##\s+What Changes\s*\n([\s\S]*?)(\n##\s|$)/)?.[1]?.trim();
-      const checks = checksOf(row.checksJson);
-      const tasks = parseJson<{ total: number; complete: number } | null>(row.tasksJson, null);
+      const tasks = await repoTasks({ provider: changeRepoRef(row).provider, fullName: row.fullName, branch: row.branch!, changeId: change.changeId }).catch(() => null);
       const siblings = rows.filter((x) => x !== row).map((x) => `- ${SCM_LABEL[changeRepoRef(x).provider]} ${x.fullName} (${x.branch})`);
       const body = [
         ticket ? `Jira: [${ticket.key}](${ticket.url}) – ${ticket.summary}` : `Jira: ${change.issueKey}`,
@@ -612,9 +654,8 @@ export async function createMergeRequests(projectId: string, issueKey: string) {
         why ? `\n## Why\n${why}` : "",
         what ? `\n## What changes\n${what}` : "",
         siblings.length ? `\n## Related changes\n${siblings.join("\n")}` : "",
-        checks?.length ? `\n## Checks (SpecHub)\n${checks.map((c) => `- ${c.ok ? "✅" : "❌"} ${c.name}: \`${c.command}\``).join("\n")}` : "",
-        tasks ? `\nTasks: ${tasks.complete}/${tasks.total} done` : "",
-        "\n---\nImplemented with Claude Code via SpecHub – please review carefully before merging.",
+        tasks?.total ? `\nTasks: ${tasks.complete}/${tasks.total} done` : "",
+        "\n---\nOpened via SpecHub.",
       ]
         .filter(Boolean)
         .join("\n");
@@ -631,29 +672,4 @@ export async function createMergeRequests(projectId: string, issueKey: string) {
     out.push({ repository: row.fullName, url: pr.url, number: pr.number, created });
   }
   return { mergeRequests: out };
-}
-
-/** Deletes the local workspace(s) – local, unpushed work is lost; the remote branches are untouched. */
-export async function resetImplementation(projectId: string, issueKey: string, repoKey?: string | null) {
-  const { change, rows } = await requirePublished(projectId, issueKey);
-  const targets = (await implWorkspaces(change, rows)).filter((x) => !repoKey || changeRepoKey(x.row) === repoKey);
-  for (const { row, dir } of targets) {
-    await removeRepoWorkspace(dir);
-    await db.changeRepo.update({ where: { id: row.id }, data: { checksJson: null, baselineJson: null, diffJson: null, tasksJson: null, remoteHeadSha: null } });
-  }
-  if (!repoKey) await removeWorkspace(change.id);
-  await db.specChange.update({ where: { id: change.id }, data: { implStatus: null, implError: null } });
-  return { reset: targets.length };
-}
-
-/** Unified diff of one file of the implementation. */
-export async function implementationFileDiff(projectId: string, issueKey: string, repoKey: string, filePath: string) {
-  const change = await findChange(projectId, issueKey);
-  if (!change) throw new AppError("No specs exist for this ticket yet.", 404);
-  const rows = await listChangeRepos(change.id);
-  const row = rows.find((r) => changeRepoKey(r) === repoKey);
-  if (!row) throw new AppError("Unknown repository.", 404);
-  const dir = (await findImplWorkspaces(change.id)).get(row.fullName.toLowerCase());
-  if (!dir) throw new AppError("The workspace does not exist (anymore).", 404);
-  return { diff: await fileDiff(dir, filePath) };
 }

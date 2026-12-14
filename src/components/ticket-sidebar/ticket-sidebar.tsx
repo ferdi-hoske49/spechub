@@ -9,13 +9,16 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { ImplStatusBadge, JiraStatusPill, SpecStatusBadge } from "@/components/status";
+import { JiraStatusPill, SpecStatusBadge } from "@/components/status";
 import { cn } from "@/lib/utils";
 import type { BoardTickets, TicketGroup, TicketSummary } from "@/lib/jira/types";
 import type { ChangeSummary } from "@/lib/specs/types";
 import type { ProjectView } from "@/lib/projects";
+import type { TicketStage } from "@/components/workspace/workspace";
 
 interface Props {
+  /** specs = all tickets of the board · implement = only tickets whose specs are published */
+  stage: TicketStage;
   projects: ProjectView[];
   project: ProjectView;
   onSelectProject: (id: string) => void;
@@ -37,27 +40,42 @@ const GROUP_LABEL: Record<TicketGroup["kind"], string> = {
   board: "Board",
 };
 
-export function TicketSidebar({ projects, project, onSelectProject, onOnlyMineChange, data, error, loading, changes, selectedKey, onSelect, onRefresh }: Props) {
+/** Stages after which a ticket without SpecHub specs needs none any more (moved there by hand as a no-code ticket, e.g. an ADR). */
+const PAST_SPECS = new Set(["implement", "review", "pr", "done"]);
+
+/**
+ * Specs page: tickets with specs in SpecHub always; others unless they are finished without code –
+ * moved past "Specs" by hand on the board, or (not moved by hand) done in Jira.
+ */
+function needsSpecs(i: TicketSummary, changes: Map<string, unknown>, manualStages: Record<string, string> | undefined): boolean {
+  if (changes.has(i.key)) return true;
+  const manual = manualStages?.[i.key];
+  return manual ? !PAST_SPECS.has(manual) : i.statusCategory !== "done";
+}
+
+export function TicketSidebar({ stage, projects, project, onSelectProject, onOnlyMineChange, data, error, loading, changes, selectedKey, onSelect, onRefresh }: Props) {
   const [query, setQuery] = useState("");
   const changeMap = useMemo(() => new Map(changes.map((c) => [c.issueKey, c])), [changes]);
 
   const groups = useMemo(() => {
     if (!data) return [];
     const q = query.trim().toLowerCase();
-    if (!q) return data.groups;
+    const inStage = (i: TicketSummary) => (stage === "specs" ? needsSpecs(i, changeMap, data.manualStages) : changeMap.get(i.key)?.status === "PUBLISHED");
     return data.groups
       .map((g) => ({
         ...g,
         issues: g.issues.filter(
-          (i) => i.key.toLowerCase().includes(q) || i.summary.toLowerCase().includes(q) || (i.assignee ?? "").toLowerCase().includes(q),
+          (i) =>
+            // A search also finds tickets the stage hides (e.g. a no-code ticket that is done).
+            q ? (stage === "specs" || inStage(i)) && (i.key.toLowerCase().includes(q) || i.summary.toLowerCase().includes(q) || (i.assignee ?? "").toLowerCase().includes(q)) : inStage(i),
         ),
       }))
       .filter((g) => g.issues.length > 0);
-  }, [data, query]);
+  }, [data, query, stage, changeMap]);
 
   const noBoard = error && /No Jira board/i.test(error.message);
   const notConfigured = error && /not configured/i.test(error.message);
-  const total = data?.groups.reduce((n, g) => n + g.issues.length, 0) ?? 0;
+  const total = groups.reduce((n, g) => n + g.issues.length, 0);
 
   return (
     <aside className="flex w-[360px] shrink-0 flex-col border-r bg-muted/20">
@@ -77,7 +95,7 @@ export function TicketSidebar({ projects, project, onSelectProject, onOnlyMineCh
             </SelectContent>
           </Select>
           <Button asChild variant="ghost" size="icon-sm" title="Edit project">
-            <Link href={`/projects?id=${encodeURIComponent(project.id)}`}>
+            <Link href={`/settings/projects?id=${encodeURIComponent(project.id)}`}>
               <Settings />
             </Link>
           </Button>
@@ -119,7 +137,7 @@ export function TicketSidebar({ projects, project, onSelectProject, onOnlyMineCh
               {noBoard ? "Select a Jira board for this project to see tickets." : notConfigured ? "Connect Jira in Settings to see tickets." : error.message}
             </p>
             <Button asChild size="sm" variant="outline">
-              <Link href={noBoard ? `/projects?id=${encodeURIComponent(project.id)}` : "/settings"}>
+              <Link href={noBoard ? `/settings/projects?id=${encodeURIComponent(project.id)}` : "/settings"}>
                 <Settings /> {noBoard ? "Edit project" : "Open Settings"}
               </Link>
             </Button>
@@ -132,7 +150,13 @@ export function TicketSidebar({ projects, project, onSelectProject, onOnlyMineCh
 
         {data && groups.length === 0 && (
           <p className="p-4 text-sm text-muted-foreground">
-            {query ? `No tickets match “${query}”.` : data.onlyMine ? "No tickets assigned to you on this board." : "No tickets on this board."}
+            {query
+              ? `No tickets match “${query}”.`
+              : stage === "implement"
+                ? "No ticket with published specs yet. Publish specs on the Specs page first."
+                : data.onlyMine
+                  ? "No open tickets assigned to you on this board – done tickets are hidden, search finds them."
+                  : "No open tickets on this board – done tickets are hidden, search finds them."}
           </p>
         )}
       </div>
@@ -221,7 +245,6 @@ function TicketRow({
           <span className="font-mono text-[11px] font-medium text-muted-foreground">{issue.key}</span>
           <span className="flex-1" />
           {change && <SpecStatusBadge status={change.status} compact />}
-          {change?.implStatus && <ImplStatusBadge status={change.implStatus} compact />}
           <JiraStatusPill status={issue.status} category={issue.statusCategory} />
         </div>
         <span className="line-clamp-2 text-[13px] leading-snug">{issue.summary}</span>

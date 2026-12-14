@@ -29,13 +29,19 @@ export class JiraClient {
     return { Authorization: `Basic ${Buffer.from(`${this.cfg.email}:${this.cfg.token}`).toString("base64")}` };
   }
 
-  async request<T = any>(path: string, params?: Record<string, string | number | undefined>): Promise<T> {
+  async request<T = any>(path: string, params?: Record<string, string | number | undefined>, init?: { method: "POST"; body: unknown }): Promise<T> {
     const url = new URL(this.cfg.baseUrl + path);
     for (const [k, v] of Object.entries(params ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
     let res: Response;
     try {
       res = await fetch(url, {
-        headers: { ...this.authHeaders(), Accept: "application/json" },
+        method: init?.method ?? "GET",
+        headers: {
+          ...this.authHeaders(),
+          Accept: "application/json",
+          ...(init ? { "Content-Type": "application/json", "X-Atlassian-Token": "no-check" } : {}),
+        },
+        body: init ? JSON.stringify(init.body) : undefined,
         cache: "no-store",
         redirect: "manual", // an SSO proxy answers an invalid session with a 3xx to its login page
         signal: AbortSignal.timeout(30_000),
@@ -62,6 +68,7 @@ export class JiraClient {
       if (res.status === 403) throw new AppError(`Jira access denied (403). ${detail}`.trim(), 403);
       throw new AppError(`Jira request failed: ${res.status} ${res.statusText} ${detail}`.trim(), res.status === 404 ? 404 : 502);
     }
+    if (res.status === 204) return undefined as T;
     const contentType = res.headers.get("content-type") ?? "";
     if (!contentType.includes("json")) {
       // Typical for SSO / reverse proxies that redirect API calls to a login page.
@@ -195,6 +202,27 @@ export class JiraClient {
     }
 
     return { board, groups, onlyMine: !!opts.onlyMine, loadedAt: new Date().toISOString() };
+  }
+
+  /** Current status of an issue (name + category: new | indeterminate | done). */
+  async getIssueStatus(key: string): Promise<{ name: string; category: string }> {
+    const issue = await this.request(`/rest/api/2/issue/${encodeURIComponent(key)}`, { fields: "status" });
+    return { name: issue.fields?.status?.name ?? "", category: issue.fields?.status?.statusCategory?.key ?? "" };
+  }
+
+  /** Transitions the issue into the first status whose name is in `names` (case-insensitive); null = no such transition is available. */
+  async transitionTo(key: string, names: string[]): Promise<{ id: string; to: string } | null> {
+    const wanted = names.map((n) => n.toLowerCase());
+    const res = await this.request<{ transitions: { id: string; name: string; to?: { name: string } }[] }>(`/rest/api/2/issue/${encodeURIComponent(key)}/transitions`);
+    // Prefer the order of `names`; match the target status first, then the transition's own name.
+    for (const w of wanted) {
+      const t = res.transitions.find((x) => (x.to?.name ?? "").toLowerCase() === w) ?? res.transitions.find((x) => x.name.toLowerCase() === w);
+      if (t) {
+        await this.request(`/rest/api/2/issue/${encodeURIComponent(key)}/transitions`, undefined, { method: "POST", body: { transition: { id: t.id } } });
+        return { id: t.id, to: t.to?.name ?? t.name };
+      }
+    }
+    return null;
   }
 
   async getIssue(key: string): Promise<TicketDetail> {

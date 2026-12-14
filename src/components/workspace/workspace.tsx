@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
@@ -10,37 +10,25 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TicketSidebar } from "@/components/ticket-sidebar/ticket-sidebar";
 import { TicketDetails } from "@/components/ticket-details/ticket-details";
+import { useWorkspace } from "@/components/workspace-provider";
 import { api, fetcher } from "@/lib/client/api";
 import type { BoardTickets } from "@/lib/jira/types";
 import type { ChangeSummary } from "@/lib/specs/types";
 import type { ProjectView } from "@/lib/projects";
+import { workspaceLabel } from "@/lib/workspaces";
+import { useLastProject, writeLastProject } from "@/lib/client/last-project";
 
-const LAST_PROJECT_KEY = "spechub:lastProject";
+export type TicketStage = "specs" | "implement";
 
-// Last used project (per browser) – only a convenience, the URL is the source of truth.
-function readLastProject(): string | null {
-  try {
-    return window.localStorage.getItem(LAST_PROJECT_KEY);
-  } catch {
-    return null;
-  }
-}
-function writeLastProject(id: string) {
-  try {
-    window.localStorage.setItem(LAST_PROJECT_KEY, id);
-  } catch {
-    /* ignore */
-  }
-}
-const noopSubscribe = () => () => {};
-
-export function Workspace() {
+/** Ticket list + details of one pipeline stage: Specs (write the specs) or Implement (build them). */
+export function Workspace({ stage }: { stage: TicketStage }) {
+  const { workspace } = useWorkspace();
   const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
-  const lastProject = useSyncExternalStore(noopSubscribe, readLastProject, () => null);
+  const lastProject = useLastProject();
 
-  const projectsQ = useSWR<{ projects: ProjectView[] }>("/api/projects", fetcher, { revalidateOnFocus: false });
+  const projectsQ = useSWR<{ projects: ProjectView[] }>(`/api/projects?workspace=${workspace}`, fetcher, { revalidateOnFocus: false });
   const projects = projectsQ.data?.projects;
   const requested = params.get("project") ?? lastProject;
   const project = projects ? (projects.find((p) => p.id === requested) ?? projects[0] ?? null) : undefined;
@@ -53,7 +41,7 @@ export function Workspace() {
   });
   const changes = useSWR<{ changes: ChangeSummary[] }>(base ? `${base}/changes` : null, fetcher, {
     revalidateOnFocus: false,
-    refreshInterval: (d) => (d?.changes.some((c) => c.status === "GENERATING" || c.implStatus === "RUNNING") ? 5000 : 0),
+    refreshInterval: (d) => (d?.changes.some((c) => c.status === "GENERATING") ? 5000 : 0),
   });
 
   const navigate = useCallback(
@@ -118,11 +106,11 @@ export function Workspace() {
       <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
         <FolderKanban className="size-8 text-muted-foreground" />
         <div>
-          <p className="font-medium">No project yet</p>
+          <p className="font-medium">No project in the {workspaceLabel(workspace)} workspace yet</p>
           <p className="text-sm text-muted-foreground">Create a project with a Jira board and one or more GitHub or GitLab repositories.</p>
         </div>
         <Button asChild>
-          <Link href="/projects?id=new">Create project</Link>
+          <Link href="/settings/projects?id=new">Create project</Link>
         </Button>
       </div>
     );
@@ -131,6 +119,7 @@ export function Workspace() {
   return (
     <div className="flex min-h-0 flex-1">
       <TicketSidebar
+        stage={stage}
         projects={projects ?? []}
         project={project}
         onSelectProject={selectProject}
@@ -148,13 +137,17 @@ export function Workspace() {
       />
       <main className="min-w-0 flex-1">
         {selected ? (
-          <TicketDetails key={`${project.id}:${selected}`} project={project} issueKey={selected} onChangesUpdated={refreshChanges} />
+          <TicketDetails key={`${project.id}:${selected}`} stage={stage} project={project} issueKey={selected} onChangesUpdated={refreshChanges} />
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-muted-foreground">
             <MousePointerClick className="size-8" />
             <div>
               <p className="font-medium text-foreground">Select a ticket</p>
-              <p className="text-sm">Pick a Jira ticket on the left to view its details and generate OpenSpec specs.</p>
+              <p className="text-sm">
+                {stage === "specs"
+                  ? "Pick a Jira ticket on the left to view its details and generate OpenSpec specs."
+                  : "Pick a ticket with published specs on the left to let Claude Code implement it."}
+              </p>
             </div>
           </div>
         )}

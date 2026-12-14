@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useState } from "react";
+import Link from "next/link";
 import useSWR from "swr";
 import { toast } from "sonner";
 import {
@@ -20,15 +21,19 @@ import {
   Undo2,
   XCircle,
   Download,
+  Hammer,
+  GitPullRequest,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Markdown } from "@/components/markdown";
-import { ImplStatusBadge, JiraStatusPill, SpecStatusBadge } from "@/components/status";
-import { ImplementationPanel, type ImplAction } from "@/components/implementation/implementation-panel";
+import { JiraStatusPill, SpecStatusBadge } from "@/components/status";
+import { TicketStageMenu } from "@/components/overview/ticket-stage-menu";
+import { ImplementPanel } from "@/components/implement/implement-panel";
 import { SpecViewer } from "@/components/spec-viewer/spec-viewer";
+import { HumanInvolvement } from "@/components/spec-viewer/human-involvement";
 import { SpecRefinement } from "@/components/spec-refinement/spec-refinement";
 import { AgentActivity } from "@/components/agent-activity/agent-activity";
 import { api, fetcher } from "@/lib/client/api";
@@ -39,6 +44,7 @@ import type { SpecChangeView, ValidationView } from "@/lib/specs/types";
 import type { ProjectView } from "@/lib/projects";
 import { SCM_LABEL, type ExistingDetection, type ScmKind } from "@/lib/scm/types";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
+import type { TicketStage } from "@/components/workspace/workspace";
 
 // Repo picker values are provider-qualified: "github:owner/repo" / "gitlab:group/sub/project".
 const repoValue = (r: { provider: ScmKind; fullName: string }) => `${r.provider}:${r.fullName}`;
@@ -50,9 +56,20 @@ const parseRepoValue = (v: string) => {
 // "auto" = the agent decides which project repositories get an OpenSpec change (primary: the project's first repository).
 const AUTO = "__auto";
 
-type Action = "generate" | "refine" | "undo" | "validate" | "publish" | "cancel" | "discard" | "import" | ImplAction | null;
+type Action = "generate" | "refine" | "undo" | "validate" | "publish" | "cancel" | "discard" | "import" | "adopt" | "mr" | null;
 
-export function TicketDetails({ project, issueKey, onChangesUpdated }: { project: ProjectView; issueKey: string; onChangesUpdated: () => void }) {
+export function TicketDetails({
+  stage,
+  project,
+  issueKey,
+  onChangesUpdated,
+}: {
+  /** specs = write / refine / publish the specs · implement = let Claude Code build the published specs */
+  stage: TicketStage;
+  project: ProjectView;
+  issueKey: string;
+  onChangesUpdated: () => void;
+}) {
   const ticketUrl = `/api/jira/issues/${encodeURIComponent(issueKey)}`;
   const specUrl = `/api/projects/${encodeURIComponent(project.id)}/tickets/${encodeURIComponent(issueKey)}/spec`;
 
@@ -128,20 +145,6 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
         action: { label: "Open", onClick: () => window.open(r.branchUrl, "_blank", "noopener") },
       });
     });
-  const implement = () => run("implement", () => api(`${specUrl}/implement`, { method: "POST", json: {} })).then((ok) => ok && setTab("activity"));
-  const followUp = (instruction: string) =>
-    run("followup", () => api(`${specUrl}/implement`, { method: "POST", json: { instruction } })).then((ok) => {
-      if (ok) setTab("activity");
-      return ok;
-    });
-  const pushImpl = () =>
-    run("push", async () => {
-      const r = await api<{ results: { repository: string; pushed: number; skipped: string[] }[] }>(`${specUrl}/implement/push`, { method: "POST" });
-      const n = r.results.reduce((x, y) => x + y.pushed, 0);
-      toast.success(`Pushed ${n} commit${n === 1 ? "" : "s"}`);
-      const skipped = r.results.flatMap((x) => x.skipped);
-      if (skipped.length) toast.warning(`Not pushed (symlinks / submodules are not supported): ${skipped.join(", ")}`, { duration: 15_000 });
-    });
   const createMr = () =>
     run("mr", async () => {
       const r = await api<{ mergeRequests: { repository: string; url: string; created: boolean }[] }>(`${specUrl}/implement/merge-request`, { method: "POST" });
@@ -150,12 +153,6 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
         action: first ? { label: "Open", onClick: () => window.open(first.url, "_blank", "noopener") } : undefined,
       });
     });
-  const resetImpl = (repoKey?: string) => {
-    const unpushed = (change?.repos ?? []).filter((r) => !repoKey || r.key === repoKey).reduce((n, r) => n + r.impl.unpushed, 0);
-    const msg = `Delete the local implementation workspace${repoKey ? "" : "s"}?${unpushed ? ` ${unpushed} unpushed commit${unpushed === 1 ? " is" : "s are"} lost.` : ""} The remote branches are not touched.`;
-    if (!window.confirm(msg)) return;
-    void run("reset", () => api(`${specUrl}/implement/reset`, { method: "POST", json: repoKey ? { repoKey } : {} }), "Workspace reset");
-  };
   const cancel = () => run("cancel", () => api(`${specUrl}/cancel`, { method: "POST" }), "Cancellation requested");
   const discard = () => {
     const msg =
@@ -167,6 +164,12 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
   };
   const importSpecs = (provider: ScmKind, repository: string, ref: string, path: string) =>
     run("import", () => api(`${specUrl}/import`, { method: "POST", json: { provider, repository, ref, path } }), "Existing specs imported");
+  const adopt = () =>
+    run("adopt", async () => {
+      const r = await api<{ adopted: boolean; message?: string; branches?: { repository: string; branch: string }[] }>(`${specUrl}/adopt`, { method: "POST" });
+      if (!r.adopted) throw new Error(r.message ?? "Nothing to take over.");
+      toast.success(`Taken over: ${r.branches!.map((b) => b.branch).join(", ")}`);
+    });
   const repoPicker =
     multiRepoProject ? (
       <RepoPicker repositories={project.repositories} value={targetRepo} onChange={setRepoChoice} disabled={action !== null} />
@@ -175,11 +178,12 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
   const ticket = ticketQ.data;
   const hasArtifacts = !!change?.artifacts.length;
   const activeTab = tab ?? (status === "GENERATING" || change?.running ? "activity" : hasArtifacts ? "specs" : "ticket");
+  const ticketQuery = `project=${encodeURIComponent(project.id)}&issue=${encodeURIComponent(issueKey)}`;
   const busy = action !== null;
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-6xl space-y-5 p-6">
+      <div className={cn("mx-auto max-w-6xl space-y-5 p-6", stage === "implement" && "2xl:max-w-[1600px]")}>
         {/* Header */}
         <div className="flex items-start gap-4">
           <div className="min-w-0 flex-1 space-y-1.5">
@@ -201,7 +205,6 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
                 </>
               )}
               {specQ.data && <SpecStatusBadge status={status} />}
-              {change?.implStatus && <ImplStatusBadge status={change.running && change.runningKind === "IMPLEMENT" ? "RUNNING" : change.implStatus} />}
             </div>
             {ticket ? (
               <h1 className="text-xl font-semibold tracking-tight">{ticket.summary}</h1>
@@ -217,87 +220,115 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
               </p>
             )}
           </div>
-          <Button variant="outline" size="sm" onClick={() => void Promise.all([ticketQ.mutate(), specQ.mutate(), existingQ.mutate()])} title="Reload ticket from Jira">
-            <RefreshCw className={cn(ticketQ.isValidating && "animate-spin")} /> Refresh
-          </Button>
+          <div className="flex shrink-0 items-center gap-2">
+            <TicketStageMenu projectId={project.id} issueKey={issueKey} onMoved={() => void Promise.all([ticketQ.mutate(), onChangesUpdated()])} />
+            <Button variant="outline" size="sm" onClick={() => void Promise.all([ticketQ.mutate(), specQ.mutate(), existingQ.mutate()])} title="Reload ticket from Jira">
+              <RefreshCw className={cn(ticketQ.isValidating && "animate-spin")} /> Refresh
+            </Button>
+          </div>
         </div>
 
-        {/* Status / action panel */}
-        <section className="rounded-xl border bg-card p-4 shadow-xs">
-          {specQ.isLoading ? (
-            <Skeleton className="h-16 w-full" />
-          ) : status === "NONE" ? (
-            <NoSpecsPanel
-              busy={busy}
-              action={action}
-              onGenerate={generate}
-              repoPicker={repoPicker}
-              noRepository={!project.repositories.length}
-              projectId={project.id}
-              detection={existingQ.data}
-              detectionLoading={existingQ.isLoading}
-              detectionError={existingQ.error}
-              onImport={importSpecs}
-            />
-          ) : status === "GENERATING" ? (
-            <div className="flex flex-wrap items-center gap-3">
-              <Loader2 className="size-5 animate-spin text-amber-600" />
-              <div className="flex-1">
-                <div className="font-medium">{change?.runs[0]?.kind === "REFINE" ? "Agent is updating the specs…" : "Agent is generating the specs…"}</div>
-                <div className="text-xs text-muted-foreground">
-                  {change?.repoScope === "auto"
-                    ? `Analysing the ticket and all ${project.repositories.length} project repositories – the agent writes a change into every repository that needs code changes.`
-                    : `Analysing ticket and repository ${change?.repository}@${change?.baseBranch}.`}{" "}
-                  You can follow every step in the activity log.
-                </div>
-              </div>
-              <Button variant="outline" size="sm" onClick={cancel} disabled={busy}>
-                <Square /> Cancel
-              </Button>
+        {/* Implement stage: needs published specs */}
+        {stage === "implement" && specQ.data && status !== "PUBLISHED" && (
+          <section className="flex flex-wrap items-center gap-3 rounded-xl border bg-card p-4 shadow-xs">
+            <FileCode2 className="size-5 text-muted-foreground" />
+            <div className="min-w-0 flex-1">
+              <div className="font-medium">{status === "NONE" ? "No specs yet" : "Specs are not published yet"}</div>
+              <div className="text-xs text-muted-foreground">Claude Code implements the published OpenSpec change – write and publish the specs first.</div>
             </div>
-          ) : status === "ERROR" ? (
-            <div className="space-y-3">
-              <Alert variant="destructive">
-                <AlertTriangle />
-                <AlertTitle>Spec generation failed</AlertTitle>
-                <AlertDescription className="whitespace-pre-wrap">{change?.error ?? "Unknown error"}</AlertDescription>
-              </Alert>
-              <div className="flex flex-wrap items-center gap-2">
-                {repoPicker}
-                <Button size="sm" onClick={generate} disabled={busy}>
-                  {action === "generate" ? <Loader2 className="animate-spin" /> : <RotateCcw />} Retry
-                </Button>
-                <Button size="sm" variant="ghost" onClick={discard} disabled={busy}>
-                  <Trash2 /> Discard
-                </Button>
-              </div>
-              {existingQ.data && (existingQ.data.specs.length > 0 || existingQ.data.branches.length > 0) && (
-                <ExistingList detection={existingQ.data} onImport={importSpecs} busy={busy} multiRepo={project.repositories.length > 1} />
-              )}
-            </div>
-          ) : status === "PUBLISHED" && change ? (
-            <PublishedPanel change={change} onDiscard={discard} busy={busy || change.running} />
-          ) : change ? (
-            <DraftPanel change={change} action={action} busy={busy} onValidate={validate} onUndo={undo} onPublish={publish} onDiscard={discard} />
-          ) : null}
-        </section>
-
-        {status === "PUBLISHED" && change && (
-          <ImplementationPanel
-            change={change}
-            specUrl={specUrl}
-            action={action}
-            busy={busy}
-            onImplement={implement}
-            onFollowUp={followUp}
-            onPush={pushImpl}
-            onCreateMr={createMr}
-            onReset={resetImpl}
-            onCancel={cancel}
-          />
+            <Button asChild size="sm">
+              <Link href={`/specs?${ticketQuery}`}>Go to Specs</Link>
+            </Button>
+          </section>
         )}
 
-        {status === "DRAFT" && change && (
+        {/* Status / action panel (Specs stage) */}
+        {stage === "specs" && (
+          <section className="rounded-xl border bg-card p-4 shadow-xs">
+            {specQ.isLoading ? (
+              <Skeleton className="h-16 w-full" />
+            ) : status === "NONE" ? (
+              <NoSpecsPanel
+                busy={busy}
+                action={action}
+                onGenerate={generate}
+                repoPicker={repoPicker}
+                noRepository={!project.repositories.length}
+                projectId={project.id}
+                issueKey={issueKey}
+                onMoved={() => void ticketQ.mutate()}
+                detection={existingQ.data}
+                detectionLoading={existingQ.isLoading}
+                detectionError={existingQ.error}
+                onImport={importSpecs}
+                onAdopt={adopt}
+              />
+            ) : status === "GENERATING" ? (
+              <div className="flex flex-wrap items-center gap-3">
+                <Loader2 className="size-5 animate-spin text-amber-600" />
+                <div className="flex-1">
+                  <div className="font-medium">{change?.runs[0]?.kind === "REFINE" ? "Agent is updating the specs…" : "Agent is generating the specs…"}</div>
+                  <div className="text-xs text-muted-foreground">
+                    {change?.repoScope === "auto"
+                      ? `Analysing the ticket and all ${project.repositories.length} project repositories – the agent writes a change into every repository that needs code changes.`
+                      : `Analysing ticket and repository ${change?.repository}@${change?.baseBranch}.`}{" "}
+                    You can follow every step in the activity log.
+                  </div>
+                </div>
+                <Button variant="outline" size="sm" onClick={cancel} disabled={busy}>
+                  <Square /> Cancel
+                </Button>
+              </div>
+            ) : status === "ERROR" ? (
+              <div className="space-y-3">
+                <Alert variant="destructive">
+                  <AlertTriangle />
+                  <AlertTitle>Spec generation failed</AlertTitle>
+                  <AlertDescription className="whitespace-pre-wrap">{change?.error ?? "Unknown error"}</AlertDescription>
+                </Alert>
+                <div className="flex flex-wrap items-center gap-2">
+                  {repoPicker}
+                  <Button size="sm" onClick={generate} disabled={busy}>
+                    {action === "generate" ? <Loader2 className="animate-spin" /> : <RotateCcw />} Retry
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={discard} disabled={busy}>
+                    <Trash2 /> Discard
+                  </Button>
+                </div>
+                {existingQ.data && (existingQ.data.specs.length > 0 || existingQ.data.branches.length > 0) && (
+                  <ExistingList detection={existingQ.data} onImport={importSpecs} onAdopt={adopt} adopting={action === "adopt"} busy={busy} multiRepo={project.repositories.length > 1} />
+                )}
+              </div>
+            ) : status === "PUBLISHED" && change ? (
+              <PublishedPanel change={change} onDiscard={discard} busy={busy || change.running} />
+            ) : change ? (
+              <DraftPanel change={change} action={action} busy={busy} onValidate={validate} onUndo={undo} onPublish={publish} onDiscard={discard} />
+            ) : null}
+          </section>
+        )}
+
+        {stage === "specs" && status === "PUBLISHED" && change && (
+          <section className="flex flex-wrap items-center gap-3 rounded-xl border border-violet-200 bg-violet-50/60 p-4 dark:border-violet-900 dark:bg-violet-950/20">
+            <Hammer className="size-5 text-violet-600" />
+            <div className="min-w-0 flex-1">
+              <div className="font-medium">Next: Implement</div>
+              <div className="text-xs text-muted-foreground">The specs are on the feature branch. Check it out, hand the command to Claude Code and follow the tasks, commits and changed files.</div>
+            </div>
+            <Button asChild size="sm">
+              <Link href={`/implement?${ticketQuery}`}>
+                <Hammer /> Go to Implement
+              </Link>
+            </Button>
+          </section>
+        )}
+
+        {stage === "implement" && status === "PUBLISHED" && change && (
+          <ImplementPanel specUrl={specUrl} onCreateMr={createMr} creatingMr={action === "mr"} busy={busy} />
+        )}
+
+        {stage === "specs" && status === "DRAFT" && change && <HumanInvolvement artifacts={change.artifacts} />}
+
+        {stage === "specs" && status === "DRAFT" && change && (
           <section className="space-y-2 rounded-xl border bg-card p-4 shadow-xs">
             <h2 className="flex items-center gap-2 text-sm font-semibold">
               <Sparkles className="size-4 text-primary" /> Refine specs
@@ -312,9 +343,11 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
               Specs {hasArtifacts ? `(${change!.artifacts.length}${change!.repos.length > 1 ? ` · ${change!.repos.length} repos` : ""})` : ""}
             </TabsTrigger>
             <TabsTrigger value="ticket">Ticket</TabsTrigger>
-            <TabsTrigger value="activity" disabled={!change}>
-              Agent activity
-            </TabsTrigger>
+            {stage === "specs" && (
+              <TabsTrigger value="activity" disabled={!change}>
+                Agent activity
+              </TabsTrigger>
+            )}
           </TabsList>
 
           <TabsContent value="specs" className="mt-3">
@@ -325,7 +358,7 @@ export function TicketDetails({ project, issueKey, onChangesUpdated }: { project
             {ticket ? <TicketContent ticket={ticket} /> : <Skeleton className="h-64 w-full" />}
           </TabsContent>
 
-          <TabsContent value="activity" className="mt-3 space-y-4">
+          <TabsContent value="activity" className="mt-3 space-y-4" hidden={stage !== "specs"}>
             {change && (
               <>
                 <AgentActivity events={events} active={status === "GENERATING" || change.running} />
@@ -388,10 +421,13 @@ function NoSpecsPanel({
   repoPicker,
   noRepository,
   projectId,
+  issueKey,
+  onMoved,
   detection,
   detectionLoading,
   detectionError,
   onImport,
+  onAdopt,
 }: {
   busy: boolean;
   action: Action;
@@ -399,18 +435,22 @@ function NoSpecsPanel({
   repoPicker: React.ReactNode;
   noRepository: boolean;
   projectId: string;
+  issueKey: string;
+  onMoved: () => void;
   detection?: ExistingDetection;
   detectionLoading: boolean;
   detectionError?: Error;
   onImport: (provider: ScmKind, repository: string, ref: string, path: string) => void;
+  onAdopt: () => void;
 }) {
   if (noRepository) {
     return (
       <div className="flex flex-wrap items-center gap-3">
         <FileCode2 className="size-5 text-muted-foreground" />
         <div className="flex-1 text-sm text-muted-foreground">This project has no repository yet. Add one to generate specs.</div>
+        <TicketStageMenu projectId={projectId} issueKey={issueKey} label="Move through the pipeline…" onMoved={onMoved} />
         <Button asChild size="sm" variant="outline">
-          <a href={`/projects?id=${encodeURIComponent(projectId)}`}>Edit project</a>
+          <a href={`/settings/projects?id=${encodeURIComponent(projectId)}`}>Edit project</a>
         </Button>
       </div>
     );
@@ -426,6 +466,7 @@ function NoSpecsPanel({
           </div>
         </div>
         {repoPicker}
+        <TicketStageMenu projectId={projectId} issueKey={issueKey} label="No code ticket (e.g. ADR)…" onMoved={onMoved} />
         <Button onClick={onGenerate} disabled={busy}>
           {action === "generate" ? <Loader2 className="animate-spin" /> : <Sparkles />} Create Specs
         </Button>
@@ -442,7 +483,7 @@ function NoSpecsPanel({
         </div>
       ))}
       {detection && (detection.specs.length > 0 || detection.branches.length > 0) && (
-        <ExistingList detection={detection} onImport={onImport} busy={busy} multiRepo={!!repoPicker} />
+        <ExistingList detection={detection} onImport={onImport} onAdopt={onAdopt} adopting={action === "adopt"} busy={busy} multiRepo={!!repoPicker} />
       )}
     </div>
   );
@@ -451,51 +492,72 @@ function NoSpecsPanel({
 function ExistingList({
   detection,
   onImport,
+  onAdopt,
+  adopting,
   busy,
   multiRepo,
 }: {
   detection: ExistingDetection;
   onImport: (provider: ScmKind, repository: string, ref: string, path: string) => void;
+  onAdopt: () => void;
+  adopting: boolean;
   busy: boolean;
   multiRepo: boolean;
 }) {
+  const branchOf = (repository: string, name: string) => detection.branches.find((b) => b.repository === repository && b.name === name);
+  // Work started outside SpecHub: specs on a ticket branch → take over branch, specs and pull/merge request in one go.
+  const adoptable = detection.specs.some((s) => s.source === "branch" && !s.archived);
   return (
     <Alert>
       <AlertTriangle />
       <AlertTitle>Existing specs / branches found for this ticket</AlertTitle>
       <AlertDescription>
+        {adoptable && (
+          <div className="mt-1 flex w-full flex-wrap items-center gap-2 text-xs">
+            <span className="flex-1">Work on this ticket started outside SpecHub. Take it over – SpecHub follows the branch, its tasks and its pull/merge request from here.</span>
+            <Button size="xs" disabled={busy} onClick={onAdopt}>
+              {adopting ? <Loader2 className="animate-spin" /> : <Download />} Take over
+            </Button>
+          </div>
+        )}
         <ul className="mt-1 w-full space-y-1.5">
-          {detection.specs.map((s) => (
-            <li key={`${s.repository}:${s.ref}:${s.path}`} className="flex flex-wrap items-center gap-2 text-xs">
-              {multiRepo && (
-                <span className="font-medium">
-                  {s.repository} <span className="font-normal text-muted-foreground">({SCM_LABEL[s.provider]})</span>
+          {detection.specs.map((s) => {
+            const mr = s.source === "branch" ? branchOf(s.repository, s.ref)?.mr : null;
+            return (
+              <li key={`${s.repository}:${s.ref}:${s.path}`} className="flex flex-wrap items-center gap-2 text-xs">
+                {multiRepo && (
+                  <span className="font-medium">
+                    {s.repository} <span className="font-normal text-muted-foreground">({SCM_LABEL[s.provider]})</span>
+                  </span>
+                )}
+                <code className="rounded bg-muted px-1">{s.path}</code>
+                <span className="text-muted-foreground">
+                  on <code>{s.ref}</code>
+                  {s.archived ? " (archived)" : ""}
+                  {s.matchedBy === "branch" ? " · added on the ticket branch" : ""}
                 </span>
-              )}
-              <code className="rounded bg-muted px-1">{s.path}</code>
-              <span className="text-muted-foreground">
-                on <code>{s.ref}</code>
-                {s.archived ? " (archived)" : ""}
-              </span>
-              <span className="flex-1" />
-              <Button asChild size="xs" variant="ghost">
-                <a href={s.url} target="_blank" rel="noreferrer">
-                  <ExternalLink /> Open
-                </a>
-              </Button>
-              <Button size="xs" variant="outline" disabled={busy} onClick={() => onImport(s.provider, s.repository, s.ref, s.path)}>
-                <Download /> Import
-              </Button>
-            </li>
-          ))}
+                {mr && <MrChip mr={mr} provider={s.provider} />}
+                <span className="flex-1" />
+                <Button asChild size="xs" variant="ghost">
+                  <a href={s.url} target="_blank" rel="noreferrer">
+                    <ExternalLink /> Open
+                  </a>
+                </Button>
+                <Button size="xs" variant="outline" disabled={busy} onClick={() => onImport(s.provider, s.repository, s.ref, s.path)}>
+                  <Download /> Import
+                </Button>
+              </li>
+            );
+          })}
           {detection.branches
             .filter((b) => !detection.specs.some((s) => s.repository === b.repository && s.ref === b.name))
             .map((b) => (
-              <li key={`${b.repository}:${b.name}`} className="flex items-center gap-2 text-xs">
+              <li key={`${b.repository}:${b.name}`} className="flex flex-wrap items-center gap-2 text-xs">
                 <GitBranch className="size-3" />
                 {multiRepo && <span className="font-medium">{b.repository}</span>}
                 <code>{b.name}</code>
                 <span className="text-muted-foreground">(no OpenSpec change on this branch)</span>
+                {b.mr && <MrChip mr={b.mr} provider={b.provider} />}
                 <span className="flex-1" />
                 <Button asChild size="xs" variant="ghost">
                   <a href={b.url} target="_blank" rel="noreferrer">
@@ -507,6 +569,17 @@ function ExistingList({
         </ul>
       </AlertDescription>
     </Alert>
+  );
+}
+
+function MrChip({ mr, provider }: { mr: NonNullable<ExistingDetection["branches"][number]["mr"]>; provider: ScmKind }) {
+  const label = mr.state === "merged" ? "merged" : mr.draft ? "draft" : "open";
+  return (
+    <a href={mr.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-muted">
+      <GitPullRequest className="size-3" />
+      {provider === "gitlab" ? "!" : "#"}
+      {mr.number} · {label}
+    </a>
   );
 }
 

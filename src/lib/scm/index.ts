@@ -9,6 +9,7 @@ import { repoCacheDir } from "@/lib/paths";
 import { getGithubConfig, getGitlabConfig, type GithubConfig, type GitlabConfig } from "@/lib/settings";
 import { GitHubProvider } from "./github";
 import { GitLabProvider } from "./gitlab";
+import { issueKeysIn } from "@/lib/jira/keys";
 import type { ScmProvider } from "./provider";
 import type { ExistingDetection, ExistingSpecLocation, PublishResult, ScmKind } from "./types";
 
@@ -124,51 +125,78 @@ function keyPattern(issueKey: string) {
   return new RegExp(`(^|[-_/])${k}(?![0-9])`, "i");
 }
 
+/** Branches whose name carries exactly this ticket key (any prefix: feature/, feat/, fix/, none …; FITUT-89 does not match FITUT-895). */
+export async function findTicketBranches(scm: ScmProvider, fullName: string, issueKey: string): Promise<string[]> {
+  const key = issueKey.toUpperCase();
+  const names = await scm.searchBranches(fullName, key);
+  return names.filter((n) => issueKeysIn(n).includes(key)).sort();
+}
+
+/** OpenSpec change folders (`openspec/changes/<id>` or `openspec/changes/archive/<id>`) of a file list. */
+function changeFolders(files: string[]): Map<string, { id: string; archived: boolean }> {
+  const out = new Map<string, { id: string; archived: boolean }>();
+  for (const f of files) {
+    const m = f.match(/^openspec\/changes\/(?:(archive)\/)?([^/]+)\//);
+    if (!m) continue;
+    const dir = m[1] ? `openspec/changes/archive/${m[2]}` : `openspec/changes/${m[2]}`;
+    if (!out.has(dir)) out.set(dir, { id: m[2], archived: !!m[1] });
+  }
+  return out;
+}
+
+/**
+ * Specs and branches of a ticket in one repository. Specs belong to the ticket when their folder name carries the key
+ * (on the base branch or a ticket branch), or when the folder was added on the ticket branch: it is neither where the branch
+ * forked off the base branch (merge base) nor on the base branch now (active or archived) – work started outside SpecHub
+ * rarely names the folder after the ticket.
+ */
 export async function detectExisting(scm: ScmProvider, fullName: string, baseBranch: string, issueKey: string): Promise<ExistingDetection> {
   const { webUrl } = await scm.getRepo(fullName);
   const pattern = keyPattern(issueKey);
-
-  const branchNames = new Set<string>();
-  for (const prefix of [`feature/${issueKey}`, `feature/${issueKey.toLowerCase()}`]) {
-    try {
-      for (const name of await scm.listBranches(fullName, prefix)) if (pattern.test(name)) branchNames.add(name);
-    } catch {
-      /* ignore */
-    }
-  }
-  const branches = [...branchNames].map((name) => ({ provider: scm.kind, repository: fullName, name, url: scm.treeUrl(webUrl, name) }));
+  const names = await findTicketBranches(scm, fullName, issueKey).catch(() => [] as string[]);
 
   const specs: ExistingSpecLocation[] = [];
-  const scan = async (branch: string, source: ExistingSpecLocation["source"]) => {
-    let files: string[];
+  const filesAt = async (branch: string, sha?: string | null): Promise<{ head: string | null; files: string[] }> => {
     try {
-      const head = await scm.branchHead(fullName, branch);
-      if (!head) return;
-      files = await scm.listFiles(fullName, head, "openspec/changes");
+      const head = sha ?? (await scm.branchHead(fullName, branch));
+      return { head, files: head ? await scm.listFiles(fullName, head, "openspec/changes") : [] };
     } catch {
-      return;
-    }
-    const seen = new Set<string>();
-    for (const f of files) {
-      const m = f.match(/^openspec\/changes\/(?:(archive)\/)?([^/]+)\//);
-      if (!m) continue;
-      const dir = m[1] ? `openspec/changes/archive/${m[2]}` : `openspec/changes/${m[2]}`;
-      if (seen.has(dir) || !pattern.test(m[2])) continue;
-      seen.add(dir);
-      specs.push({
-        provider: scm.kind,
-        repository: fullName,
-        source,
-        ref: branch,
-        path: dir,
-        changeId: m[2],
-        archived: !!m[1],
-        url: scm.treeUrl(webUrl, branch, dir),
-      });
+      return { head: null, files: [] };
     }
   };
-  await scan(baseBranch, "base-branch");
-  for (const b of branches) await scan(b.name, "branch");
+
+  const base = await filesAt(baseBranch);
+  const baseFolders = changeFolders(base.files);
+  const plain = (id: string) => id.replace(/^\d{4}-\d{2}-\d{2}-/, "");
+  const onBase = new Set([...baseFolders.values()].map((f) => plain(f.id)));
+  for (const [dir, f] of baseFolders) {
+    if (!pattern.test(f.id)) continue;
+    specs.push({ provider: scm.kind, repository: fullName, source: "base-branch", ref: baseBranch, path: dir, changeId: f.id, archived: f.archived, url: scm.treeUrl(webUrl, baseBranch, dir), matchedBy: "name" });
+  }
+
+  const branches = await Promise.all(
+    names.map(async (name) => {
+      const at = await filesAt(name);
+      // Folders that existed when the branch was created (and were maybe removed on the base branch since) are not the ticket's.
+      const forkSha = at.head && base.head ? await scm.mergeBase(fullName, base.head, at.head) : null;
+      const atFork = forkSha && forkSha !== base.head ? new Set([...changeFolders((await filesAt(name, forkSha)).files).values()].map((f) => plain(f.id))) : new Set<string>();
+      for (const [dir, f] of changeFolders(at.files)) {
+        const byName = pattern.test(f.id);
+        const added = !f.archived && !onBase.has(plain(f.id)) && !atFork.has(plain(f.id));
+        if (!byName && !added) continue;
+        specs.push({ provider: scm.kind, repository: fullName, source: "branch", ref: name, path: dir, changeId: f.id, archived: f.archived, url: scm.treeUrl(webUrl, name, dir), matchedBy: byName ? "name" : "branch" });
+      }
+      const pr = await scm.findPullRequest(fullName, name, { anyState: true }).catch(() => null);
+      return {
+        provider: scm.kind,
+        repository: fullName,
+        name,
+        url: scm.treeUrl(webUrl, name),
+        headSha: at.head,
+        mr: pr ? { number: pr.number, url: pr.url, state: pr.state ?? "open", draft: pr.draft } : null,
+      };
+    }),
+  );
   return { specs, branches };
 }
 
@@ -195,18 +223,23 @@ export async function readRemoteDirectory(scm: ScmProvider, fullName: string, br
 export async function publishBranch(
   scm: ScmProvider,
   fullName: string,
-  opts: { baseBranch: string; branch: string; message: string; files: { path: string; content: string }[]; ensureOpenspecConfig?: string },
+  opts: {
+    baseBranch: string;
+    branch: string;
+    message: string;
+    files: { path: string; content: string }[];
+    /** Further files depending on the base branch's content (read at the base commit), e.g. OpenSpec setup files. */
+    setupFiles?: (read: (path: string) => Promise<string | null>) => Promise<{ path: string; content: string }[]>;
+  },
 ): Promise<PublishResult> {
   if (await scm.branchHead(fullName, opts.branch)) {
     throw new AppError(`Branch "${opts.branch}" already exists in ${fullName}. It will not be overwritten.`, 409, "BRANCH_EXISTS");
   }
   const baseSha = await requireBranchHead(scm, fullName, opts.baseBranch);
-  const files = [...opts.files];
-  let addedConfig = false;
-  if (opts.ensureOpenspecConfig && (await scm.readFile(fullName, baseSha, "openspec/config.yaml")) === null) {
-    files.push({ path: "openspec/config.yaml", content: opts.ensureOpenspecConfig });
-    addedConfig = true;
-  }
+  const setup = opts.setupFiles ? await opts.setupFiles((p) => scm.readFile(fullName, baseSha, p)) : [];
+  const own = new Set(opts.files.map((f) => f.path));
+  const files = [...opts.files, ...setup.filter((f) => !own.has(f.path))];
+  const addedConfig = setup.some((f) => f.path === "openspec/config.yaml");
   const { commitSha } = await scm.createBranchWithCommit(fullName, { branch: opts.branch, baseSha, message: opts.message, files });
   const { webUrl } = await scm.getRepo(fullName);
   return { branch: opts.branch, commitSha, baseSha, branchUrl: scm.treeUrl(webUrl, opts.branch), addedConfig };

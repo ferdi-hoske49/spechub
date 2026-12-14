@@ -1,10 +1,7 @@
-import { Suspense } from "react";
-import { Workspace } from "@/components/workspace/workspace";
+import { PipelineBoard } from "@/components/overview/pipeline-board";
+
+export const metadata = { title: "Overview · SpecHub" };
 
 export default function Page() {
-  return (
-    <Suspense>
-      <Workspace />
-    </Suspense>
-  );
+  return <PipelineBoard />;
 }

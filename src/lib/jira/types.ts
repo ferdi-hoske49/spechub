@@ -29,6 +29,8 @@ export interface BoardTickets {
   /** true = only issues assigned to the authenticated Jira account. */
   onlyMine: boolean;
   loadedAt: string;
+  /** Pipeline stage of tickets moved by hand on SpecHub's board (e.g. a no-code ticket marked as done), by issue key. */
+  manualStages?: Record<string, string>;
 }
 
 export interface TicketDetail extends TicketSummary {
