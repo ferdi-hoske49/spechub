@@ -2,7 +2,7 @@ import "server-only";
 import { currentWorkspace } from "@/lib/workspace-context";
 import { db } from "@/lib/db";
 import { AppError, ConfigError, errorMessage } from "@/lib/errors";
-import { JiraClient } from "@/lib/jira/client";
+import { trackerFor, trackerProblem, type TicketTracker } from "@/lib/tickets/tracker";
 import { issueKeysIn } from "@/lib/jira/keys";
 import type { BoardTickets, TicketSummary } from "@/lib/jira/types";
 import { jiraSyncError, jiraTargetFor, manualJiraTarget, statusRank, syncJiraStatus } from "@/lib/jira/sync";
@@ -46,11 +46,11 @@ const boardCache = (g.__spechubBoards ??= new Map());
 const BOARD_TTL_MS = 45_000;
 
 /** Board tickets, cached briefly – the overview polls while agents are running. */
-async function boardTickets(jira: JiraClient, project: ProjectView): Promise<BoardTickets> {
-  const key = `${project.id}:${project.jiraBoardId}:${project.onlyMyTickets}`;
+async function boardTickets(tracker: TicketTracker, project: ProjectView): Promise<BoardTickets> {
+  const key = `${project.id}:${project.tracker}:${project.tracker === "github" ? project.githubProjectId : project.jiraBoardId}:${project.onlyMyTickets}`;
   const hit = boardCache.get(key);
   if (hit && Date.now() - hit.at < BOARD_TTL_MS) return hit.value;
-  const value = await jira.getBoardTickets(project.jiraBoardId, { onlyMine: project.onlyMyTickets });
+  const value = await tracker.getBoardTickets({ onlyMine: project.onlyMyTickets });
   boardCache.set(key, { value, at: Date.now() });
   return value;
 }
@@ -245,7 +245,7 @@ function linkRequests(loaded: LoadedProject[], authored: MergeRequestListItem[])
 /* Tickets                                                             */
 /* ------------------------------------------------------------------ */
 
-async function ticketTitle(jira: JiraClient | null, key: string, known: Map<string, TicketSummary>): Promise<{ summary: string | null; status: string | null }> {
+async function ticketTitle(jira: TicketTracker | null, key: string, known: Map<string, TicketSummary>): Promise<{ summary: string | null; status: string | null }> {
   const cacheKey = `${currentWorkspace()}:${key}`;
   const t = known.get(key);
   if (t) {
@@ -268,11 +268,13 @@ const MAX_DONE_FROM_JIRA = 10;
 
 const STAGE_LABEL: Record<Stage, string> = { ticket: "Ticket", specs: "Specs", implement: "Implement", review: "Review", pr: "Pull request", done: "Merged" };
 
-const jiraUrl = (jira: JiraClient | null, key: string) => (jira ? `${jira.baseUrl}/browse/${encodeURIComponent(key)}` : null);
+const jiraUrl = (jira: TicketTracker | null, key: string) => jira?.browseUrl(key) ?? null;
 
-/** A project with its SpecHub changes and (live) Jira board. */
+/** A project with its SpecHub changes and (live) board – Jira or GitHub Project. */
 interface LoadedProject {
   project: ProjectView;
+  /** The project's ticket source (null = not connected). */
+  tracker: TicketTracker | null;
   changes: ChangeRow[];
   tickets: BoardTickets | null;
   /** Jira could not be loaded (only the "Ticket" column and the titles are missing then). */
@@ -283,18 +285,19 @@ interface LoadedProject {
   branches: Map<string, { repository: string; branch: string }[]>;
 }
 
-async function loadProject(project: ProjectView, jira: JiraClient | null, jiraProblem: string | null, syncCfg: JiraSyncConfig): Promise<LoadedProject> {
+async function loadProject(project: ProjectView, syncCfg: JiraSyncConfig): Promise<LoadedProject> {
   let changes = await listChangesForOverview(project.id);
+  const { jira, jiraProblem } = await trackerOrNull(project);
   let tickets: BoardTickets | null = null;
   let error: string | null = jiraProblem;
-  if (jira && project.jiraBoardId) {
+  if (jira && project.boardName) {
     try {
       tickets = await boardTickets(jira, project);
     } catch (err) {
       error = errorMessage(err);
     }
-  } else if (jira && !project.jiraBoardId) {
-    error = "No Jira board selected for this project.";
+  } else if (jira) {
+    error = project.tracker === "github" ? "No GitHub Project selected for this project." : "No Jira board selected for this project.";
   }
   // Board tickets started without SpecHub (a branch carries the key): take over specs, branch and pull/merge request once.
   const tracked = new Set(changes.map((c) => c.issueKey));
@@ -309,16 +312,15 @@ async function loadProject(project: ProjectView, jira: JiraClient | null, jiraPr
   const add = (key: string) => key.includes("-") && prefixes.add(key.slice(0, key.lastIndexOf("-")).toUpperCase());
   for (const c of changes) add(c.issueKey);
   for (const grp of tickets?.groups ?? []) for (const i of grp.issues) add(i.key);
-  return { project, changes, tickets, error, prefixes, branches };
+  return { project, tracker: jira, changes, tickets, error, prefixes, branches };
 }
 
 async function projectCards(
   loaded: LoadedProject,
-  jira: JiraClient | null,
   syncCfg: JiraSyncConfig,
   linked: LinkedMr[],
 ): Promise<{ cards: OverviewCard[]; info: OverviewProject; warnings: string[] }> {
-  const { project, changes, tickets, error } = loaded;
+  const { project, changes, tickets, error, tracker: jira } = loaded;
   const warnings: string[] = [];
   const known = new Map<string, TicketSummary>();
   for (const grp of tickets?.groups ?? []) for (const i of grp.issues) known.set(i.key, i);
@@ -448,7 +450,7 @@ async function projectCards(
         tasks: null,
         running: false,
         attention: false,
-        note: branchNote ?? (stage === "ticket" ? null : `Jira status: ${t.status} – no specs in SpecHub`),
+        note: branchNote ?? (stage === "ticket" ? null : `${jira?.label ?? "Ticket"} status: ${t.status} – no specs in SpecHub`),
         prs: [],
         reviewRequest: null,
         mrOnly: false,
@@ -548,12 +550,13 @@ async function projectCards(
       const change = changes.find((c) => c.issueKey === card.issueKey);
       if (!change) continue;
       const target = card.manual ? manualJiraTarget(card.stage) : jiraTargetFor(card.stage);
-      if (target) void syncJiraStatus({ id: change.id, issueKey: change.issueKey, jiraSynced: change.jiraSynced }, target);
+      if (target) void syncJiraStatus({ id: change.id, projectId: project.id, issueKey: change.issueKey, jiraSynced: change.jiraSynced }, target);
       card.jiraProblem = jiraSyncError(card.issueKey);
     }
   }
 
-  return { cards, info: { id: project.id, name: project.name, error }, warnings };
+  for (const card of cards) card.tracker = project.tracker;
+  return { cards, info: { id: project.id, name: project.name, tracker: project.tracker, error }, warnings };
 }
 
 /** Pull/merge requests of others waiting for my review, limited to the repositories of the workspace's projects. */
@@ -608,21 +611,21 @@ async function inboxOrNull(): Promise<{ inbox: MergeRequestInbox | null; warning
   }
 }
 
-async function jiraOrNull(): Promise<{ jira: JiraClient | null; jiraProblem: string | null }> {
+/** The project's ticket source – Jira board or GitHub Project (null + the reason when it is not connected). */
+async function trackerOrNull(project: ProjectView): Promise<{ jira: TicketTracker | null; jiraProblem: string | null }> {
   try {
-    return { jira: await JiraClient.fromSettings(), jiraProblem: null };
+    return { jira: await trackerFor(project), jiraProblem: null };
   } catch (err) {
-    return { jira: null, jiraProblem: err instanceof ConfigError ? "Jira is not connected – connect it in Settings to see incoming tickets." : errorMessage(err) };
+    return { jira: null, jiraProblem: trackerProblem(project, err) };
   }
 }
 
 export async function buildOverview(workspace: WorkspaceId): Promise<OverviewView> {
   const projects = await listProjects(workspace);
-  const { jira, jiraProblem } = await jiraOrNull();
   const syncCfg = await getJiraSyncConfig();
-  const [loaded, { inbox, warning }] = await Promise.all([Promise.all(projects.map((p) => loadProject(p, jira, jiraProblem, syncCfg))), inboxOrNull()]);
+  const [loaded, { inbox, warning }] = await Promise.all([Promise.all(projects.map((p) => loadProject(p, syncCfg))), inboxOrNull()]);
   const linked = linkRequests(loaded, inbox?.authored ?? []);
-  const parts = await Promise.all(loaded.map((l) => projectCards(l, jira, syncCfg, linked.get(l.project.id) ?? [])));
+  const parts = await Promise.all(loaded.map((l) => projectCards(l, syncCfg, linked.get(l.project.id) ?? [])));
   const warnings = parts.flatMap((p) => p.warnings);
   const { cards: requested, warnings: requestWarnings } = inbox ? await reviewRequestCards(projects, inbox) : { cards: [], warnings: warning ? [warning] : [] };
   return {
@@ -640,12 +643,13 @@ export async function buildTicketStage(projectId: string, issueKey: string): Pro
   const projects = await listProjects(currentWorkspace());
   const project = projects.find((p) => p.id === projectId);
   if (!project) throw new AppError("Project not found.", 404);
-  const { jira, jiraProblem } = await jiraOrNull();
   const syncCfg = await getJiraSyncConfig();
   // Links are assigned across all projects of the workspace, exactly like on the board.
-  const [loaded, { inbox }] = await Promise.all([Promise.all(projects.map((p) => loadProject(p, jira, jiraProblem, syncCfg))), inboxOrNull()]);
+  const [loaded, { inbox }] = await Promise.all([Promise.all(projects.map((p) => loadProject(p, syncCfg))), inboxOrNull()]);
   const linked = linkRequests(loaded, inbox?.authored ?? []);
-  const { cards } = await projectCards(loaded.find((l) => l.project.id === projectId)!, jira, syncCfg, linked.get(projectId) ?? []);
+  const own = loaded.find((l) => l.project.id === projectId)!;
+  const jira = own.tracker;
+  const { cards } = await projectCards(own, syncCfg, linked.get(projectId) ?? []);
   const card = cards.find((c) => c.issueKey === key && !c.mrOnly);
   if (card) return { stage: card.stage, derivedStage: card.derivedStage, manual: card.manual, jiraStatus: card.jiraStatus };
   // Not on the board (e.g. Done long ago): place it by its Jira status like the board does.

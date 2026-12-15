@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import useSWR from "swr";
 import { toast } from "sonner";
 import { Bot, ChevronRight, ClipboardCopy, ExternalLink, GitBranch, GitMerge, Hourglass, Loader2, Play, Send, Square, Terminal, ThumbsUp, TriangleAlert, UserRound } from "lucide-react";
@@ -49,6 +50,8 @@ export function MrDetails({ provider, repository, number, reviewId, onSelectRevi
   const discussionQ = useSWR<MergeRequestDiscussionView>(url.replace("/detail?", "/discussion?"), fetcher, { refreshInterval: 60_000, shouldRetryOnError: false });
   const discussion = { threads: discussionQ.data?.threads ?? [], error: discussionQ.data?.error ?? (discussionQ.error ? (discussionQ.error as Error).message : null), loading: discussionQ.isLoading };
   const running = view?.reviews.some((r) => r.status === "RUNNING") ?? false;
+  // The side column's slot for the findings and the local branch, so the main column holds only the summary and the diff.
+  const [sideSlot, setSideSlot] = useState<HTMLDivElement | null>(null);
   // Resolve / reopen threads on the PR/MR itself; the list is updated right away and reloaded afterwards.
   const resolver: ThreadResolver = {
     threads: discussion.threads,
@@ -80,6 +83,21 @@ export function MrDetails({ provider, repository, number, reviewId, onSelectRevi
   }
   const { mr } = view;
   const kind = provider === "gitlab" ? "merge request" : "pull request";
+  // Fixing happens in the local branch (Claude Code with the fix prompt) – only on my own open request, and only while
+  // there is something to fix (or local commits still to push). The review agent itself never runs there.
+  const fixLocally = (toFix: number) =>
+    view.authorStatus && (mr.state === "open" || mr.state === "opened") ? (
+      <LocalBranchPanel
+        provider={provider}
+        repository={repository}
+        number={number}
+        hasFixes={toFix > 0}
+        onPushed={() => {
+          void mrQ.mutate();
+          onChanged();
+        }}
+      />
+    ) : null;
 
   return (
     <ThreadResolverContext.Provider value={resolver}>
@@ -97,9 +115,9 @@ export function MrDetails({ provider, repository, number, reviewId, onSelectRevi
           <div className="flex items-start gap-3">
             <h1 className="min-w-0 flex-1 text-xl leading-snug font-semibold tracking-tight">{mr.title}</h1>
             {view.ticket && (
-              <Button asChild size="sm" variant="outline" title={`Open ${view.ticket.key} in Jira`}>
+              <Button asChild size="sm" variant="outline" title={`Open ${view.ticket.key} in ${view.ticket.source}`}>
                 <a href={view.ticket.url} target="_blank" rel="noreferrer">
-                  Open {view.ticket.key} in Jira <ExternalLink />
+                  Open {view.ticket.key} in {view.ticket.source} <ExternalLink />
                 </a>
               </Button>
             )}
@@ -158,19 +176,6 @@ export function MrDetails({ provider, repository, number, reviewId, onSelectRevi
           }}
         />
 
-        {(mr.state === "open" || mr.state === "opened") && (
-          <LocalBranchPanel
-            provider={provider}
-            repository={repository}
-            number={number}
-            mine={!!view.authorStatus}
-            onPushed={() => {
-              void mrQ.mutate();
-              onChanged();
-            }}
-          />
-        )}
-
         <AssignAgent
           provider={provider}
           repository={repository}
@@ -205,6 +210,7 @@ export function MrDetails({ provider, repository, number, reviewId, onSelectRevi
             </Select>
           </div>
         )}
+        <div ref={setSideSlot} className="space-y-5 empty:hidden" />
         </aside>
 
         <div className="min-w-0 space-y-5 2xl:col-start-1 2xl:row-start-1">
@@ -217,6 +223,8 @@ export function MrDetails({ provider, repository, number, reviewId, onSelectRevi
             kind={kind}
             discussion={discussion}
             mrFixPromptUrl={url.replace("/detail?", "/fix-prompt?")}
+            fixLocally={fixLocally}
+            sideSlot={sideSlot}
             onSelectReview={(id) => onSelectReview(id)}
             onUpdated={() => {
               void reviewQ.mutate();
@@ -237,6 +245,7 @@ export function MrDetails({ provider, repository, number, reviewId, onSelectRevi
               loading={discussion.loading}
               fixPromptUrl={url.replace("/detail?", "/fix-prompt?")}
             />
+            {sideSlot && createPortal(fixLocally(discussion.threads.filter(isOpenFeedback).length), sideSlot)}
             <section className="space-y-2">
               <h2 className="text-sm font-semibold">Changes</h2>
               <ReviewDiff files={view.files} comments={[]} provider={provider} editable={false} busyId={null} onAction={() => {}} threads={discussion.threads} />
@@ -451,6 +460,8 @@ function ReviewPanel({
   kind,
   discussion,
   mrFixPromptUrl,
+  fixLocally,
+  sideSlot,
   onSelectReview,
   onUpdated,
 }: {
@@ -460,6 +471,10 @@ function ReviewPanel({
   discussion: { threads: MergeRequestDiscussionView["threads"]; error: string | null; loading: boolean };
   /** Fix prompt with the open comments only (while the review is not finished). */
   mrFixPromptUrl: string;
+  /** The local branch to fix in, given how much the fix prompt holds. */
+  fixLocally: (toFix: number) => ReactNode;
+  /** Where the findings and the local branch go: the side column. */
+  sideSlot: HTMLElement | null;
   onSelectReview: (id: string) => void;
   onUpdated: () => void;
 }) {
@@ -620,47 +635,57 @@ function ReviewPanel({
 
       <PriorFindings review={review} onShowPrevious={onSelectReview} />
 
-      {/* Findings overview */}
-      {live.length > 0 && (
-        <section className="space-y-1.5">
-          <div className="flex items-center gap-2">
-            <h2 className="flex-1 text-sm font-semibold">{review.previous ? "New findings" : "Findings"}</h2>
-            {/* Working on the findings (Claude Code in the local branch) – publishing them is in the summary above. */}
-            {done && fixable + openFeedback > 0 && (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void copyFixPrompt(`${base}/fix-prompt`)}
-                title={`Copy the findings${openFeedback ? " and the open comments of colleagues" : ""} as a prompt for Claude Code`}
-              >
-                <ClipboardCopy /> Copy fix prompt ({fixable + openFeedback})
-              </Button>
+      {/* The findings and the local branch to fix them in sit in the side column. */}
+      {sideSlot &&
+        createPortal(
+          <>
+            {/* Findings overview */}
+            {live.length > 0 && (
+              <section className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <h2 className="flex-1 text-sm font-semibold">{review.previous ? "New findings" : "Findings"}</h2>
+                  {/* Working on the findings (Claude Code in the local branch) – publishing them is in the summary. */}
+                  {done && fixable + openFeedback > 0 && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void copyFixPrompt(`${base}/fix-prompt`)}
+                      title={`Copy the findings${openFeedback ? " and the open comments of colleagues" : ""} as a prompt for Claude Code`}
+                    >
+                      <ClipboardCopy /> Copy fix prompt ({fixable + openFeedback})
+                    </Button>
+                  )}
+                </div>
+                <ul className="divide-y rounded-lg border text-sm">
+                  {[...live]
+                    .sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity))
+                    .map((c) => (
+                      <li key={c.id}>
+                        <button
+                          type="button"
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50"
+                          onClick={() => revealInDiff(commentAnchorId(c.id), c.path)}
+                        >
+                          <span aria-hidden title={SEVERITY_META[c.severity].label}>
+                            {SEVERITY_META[c.severity].emoji}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">{c.title}</span>
+                          <span className="max-w-[45%] truncate font-mono text-[11px] text-muted-foreground">
+                            {c.path}:{c.line}
+                          </span>
+                          {c.status === "PUBLISHED" && <span className="text-[10px] text-emerald-700 dark:text-emerald-400">published</span>}
+                        </button>
+                      </li>
+                    ))}
+                </ul>
+              </section>
             )}
-          </div>
-          <ul className="divide-y rounded-lg border text-sm">
-            {[...live]
-              .sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity))
-              .map((c) => (
-                <li key={c.id}>
-                  <button
-                    type="button"
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50"
-                    onClick={() => revealInDiff(commentAnchorId(c.id), c.path)}
-                  >
-                    <span aria-hidden title={SEVERITY_META[c.severity].label}>
-                      {SEVERITY_META[c.severity].emoji}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">{c.title}</span>
-                    <span className="max-w-[45%] truncate font-mono text-[11px] text-muted-foreground">
-                      {c.path}:{c.line}
-                    </span>
-                    {c.status === "PUBLISHED" && <span className="text-[10px] text-emerald-700 dark:text-emerald-400">published</span>}
-                  </button>
-                </li>
-              ))}
-          </ul>
-        </section>
-      )}
+
+            {/* What the fix prompt holds: the findings (once the review is done) and the open comments of colleagues. */}
+            {fixLocally((done ? fixable : 0) + openFeedback)}
+          </>,
+          sideSlot,
+        )}
 
       <DiscussionSection
         threads={threads}
@@ -674,16 +699,7 @@ function ReviewPanel({
 
       {review.files.length > 0 && (
         <section className="space-y-2">
-          <div className="flex items-center gap-2">
-            <h2 className="flex-1 text-sm font-semibold">Changes {done || running ? "with review comments" : threads.length ? "with comments" : ""}</h2>
-            {done && drafts.length > 0 && (
-              <Button size="sm" disabled={!!busy} onClick={() => void publish(undefined, !review.summaryUrl)}>
-                {busy === "all" ? <Loader2 className="animate-spin" /> : <Send />}
-                Send review: {drafts.length} comment{drafts.length === 1 ? "" : "s"}
-                {review.summaryUrl ? "" : " + summary"}
-              </Button>
-            )}
-          </div>
+          <h2 className="text-sm font-semibold">Changes {done || running ? "with review comments" : threads.length ? "with comments" : ""}</h2>
           <ReviewDiff
             files={review.files}
             comments={review.comments}

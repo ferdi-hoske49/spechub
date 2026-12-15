@@ -32,6 +32,7 @@ import { useWorkspace } from "@/components/workspace-provider";
 import { api, fetcher } from "@/lib/client/api";
 import { cn } from "@/lib/utils";
 import type { JiraBoard } from "@/lib/jira/types";
+import { TRACKER_LABEL, type GithubProjectInfo, type TrackerKind } from "@/lib/tickets/types";
 import type { ProjectView } from "@/lib/projects";
 import { SCM_KINDS, SCM_LABEL, type ScmKind, type ScmRepoInfo } from "@/lib/scm/types";
 import { WORKSPACES, workspaceLabel, workspaceOf, type WorkspaceId } from "@/lib/workspaces";
@@ -50,22 +51,42 @@ interface RepoRow {
 interface Form {
   name: string;
   workspace: WorkspaceId;
+  tracker: TrackerKind;
   jiraBoardId: number | null;
   jiraBoardName: string;
+  githubProjectId: string | null;
+  githubProjectTitle: string;
+  githubProjectUrl: string;
   onlyMyTickets: boolean;
   repositories: RepoRow[];
 }
 
 const emptyRow = (provider: ScmKind = "github"): RepoRow => ({ provider, fullName: "", baseBranch: "main", setupCommand: "", checkCommands: "" });
-const emptyForm = (workspace: WorkspaceId): Form => ({ name: "", workspace, jiraBoardId: null, jiraBoardName: "", onlyMyTickets: true, repositories: [emptyRow()] });
+const emptyForm = (workspace: WorkspaceId): Form => ({
+  name: "",
+  workspace,
+  // Sihu (private) projects mostly live on GitHub.
+  tracker: workspace === "sihu" ? "github" : "jira",
+  jiraBoardId: null,
+  jiraBoardName: "",
+  githubProjectId: null,
+  githubProjectTitle: "",
+  githubProjectUrl: "",
+  onlyMyTickets: true,
+  repositories: [emptyRow()],
+});
 const PATH_PLACEHOLDER: Record<ScmKind, string> = { github: "owner/repo", gitlab: "group/subgroup/project" };
 
 function toForm(p: ProjectView): Form {
   return {
     name: p.name,
     workspace: workspaceOf(p.workspace),
+    tracker: p.tracker,
     jiraBoardId: p.jiraBoardId,
     jiraBoardName: p.jiraBoardName,
+    githubProjectId: p.githubProjectId,
+    githubProjectTitle: p.githubProjectTitle,
+    githubProjectUrl: p.githubProjectUrl,
     onlyMyTickets: p.onlyMyTickets,
     repositories: p.repositories.length ? p.repositories.map((r) => ({ ...r })) : [emptyRow()],
   };
@@ -108,7 +129,7 @@ export function ProjectsManager() {
           >
             <span className="w-full truncate text-sm">{p.name}</span>
             <span className="w-full truncate text-[11px] font-normal text-muted-foreground">
-              {p.jiraBoardName || "no board"} · {p.repositories.length} repo{p.repositories.length === 1 ? "" : "s"}
+              {p.boardName ? `${TRACKER_LABEL[p.tracker]}: ${p.boardName}` : "no board"} · {p.repositories.length} repo{p.repositories.length === 1 ? "" : "s"}
               {p.repositories.some((r) => r.provider === "gitlab") ? (p.repositories.some((r) => r.provider === "github") ? " (GitHub + GitLab)" : " (GitLab)") : ""}
             </span>
           </button>
@@ -155,6 +176,11 @@ function ProjectEditor({
   const [boards, setBoards] = useState<JiraBoard[] | null>(null);
   const [boardFilter, setBoardFilter] = useState("");
   const [loadingBoards, setLoadingBoards] = useState(false);
+  const [ghProjects, setGhProjects] = useState<GithubProjectInfo[] | null>(null);
+  const [ghWarnings, setGhWarnings] = useState<string[]>([]);
+  const [ghFilter, setGhFilter] = useState("");
+  const [ghUrl, setGhUrl] = useState("");
+  const [loadingGh, setLoadingGh] = useState(false);
   const [repos, setRepos] = useState<Partial<Record<ScmKind, ScmRepoInfo[]>>>({});
   const [loadingRepos, setLoadingRepos] = useState<ScmKind | null>(null);
   const [branches, setBranches] = useState<Record<string, string[]>>({});
@@ -182,6 +208,30 @@ function ProjectEditor({
       setLoadingBoards(false);
     }
   };
+
+  const loadGithubProjects = async (url?: string) => {
+    setLoadingGh(true);
+    try {
+      const r = await api<{ projects: GithubProjectInfo[]; warnings: string[] }>("/api/github/projects", { method: "POST", json: url ? { url } : {} });
+      if (url) {
+        const p = r.projects[0];
+        if (p) pickGithubProject(p);
+        setGhProjects((list) => (p && !(list ?? []).some((x) => x.id === p.id) ? [p, ...(list ?? [])] : list));
+        setGhUrl("");
+      } else {
+        setGhProjects(r.projects);
+        setGhWarnings(r.warnings);
+        if (!r.projects.length) toast.warning("The GitHub token sees no project – create one on GitHub, or paste its URL below.");
+      }
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoadingGh(false);
+    }
+  };
+
+  const pickGithubProject = (p: GithubProjectInfo) =>
+    setForm((f) => ({ ...f, githubProjectId: p.id, githubProjectTitle: p.title, githubProjectUrl: p.url, name: f.name || p.title }));
 
   const loadRepos = async (provider: ScmKind) => {
     setLoadingRepos(provider);
@@ -243,8 +293,12 @@ function ProjectEditor({
       const payload = {
         name: form.name,
         workspace: form.workspace,
+        tracker: form.tracker,
         jiraBoardId: form.jiraBoardId,
         jiraBoardName: form.jiraBoardName,
+        githubProjectId: form.githubProjectId,
+        githubProjectTitle: form.githubProjectTitle,
+        githubProjectUrl: form.githubProjectUrl,
         onlyMyTickets: form.onlyMyTickets,
         repositories: form.repositories
           .filter((r) => r.fullName.trim())
@@ -285,9 +339,14 @@ function ProjectEditor({
     return (boards ?? []).filter((b) => !q || b.name.toLowerCase().includes(q) || (b.projectKey ?? "").toLowerCase().includes(q) || String(b.id) === q);
   }, [boards, boardFilter]);
 
+  const filteredGh = useMemo(() => {
+    const q = ghFilter.trim().toLowerCase();
+    return (ghProjects ?? []).filter((p) => !q || p.title.toLowerCase().includes(q) || p.owner.toLowerCase().includes(q) || String(p.number) === q);
+  }, [ghProjects, ghFilter]);
+
   return (
     <div className="space-y-6">
-      <Section icon={FolderKanban} title={project ? project.name : "New project"} description="A project combines one Jira board with one or more GitHub or GitLab repositories.">
+      <Section icon={FolderKanban} title={project ? project.name : "New project"} description="A project combines one ticket source – a Jira board or a GitHub Project – with one or more GitHub or GitLab repositories.">
         <Field label="Name">
           <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. DeveloperHub" />
         </Field>
@@ -307,39 +366,118 @@ function ProjectEditor({
         </Field>
       </Section>
 
-      <Section icon={SquareKanban} title="Jira board" description="Tickets are loaded live from this board, grouped by sprint.">
-        <Field label="Board" hint={form.jiraBoardId ? `Selected: ${form.jiraBoardName || "Board"} (#${form.jiraBoardId})` : "Load the boards of your Jira connection to choose one."}>
-          <div className="space-y-2">
-            <div className="flex gap-2">
-              <Input value={boardFilter} onChange={(e) => setBoardFilter(e.target.value)} placeholder="Filter boards…" disabled={!boards} />
-              <Button variant="outline" onClick={loadBoards} disabled={loadingBoards}>
-                {loadingBoards && <Loader2 className="animate-spin" />} Load boards
-              </Button>
-            </div>
-            {boards && (
-              <div className="max-h-56 overflow-y-auto rounded-md border">
-                {filteredBoards.length === 0 && <p className="p-3 text-xs text-muted-foreground">No boards found.</p>}
-                {filteredBoards.map((b) => (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => setForm((f) => ({ ...f, jiraBoardId: b.id, jiraBoardName: b.name, name: f.name || b.name }))}
-                    className={cn(
-                      "flex w-full items-center gap-2 border-b px-3 py-1.5 text-left text-sm last:border-b-0 hover:bg-muted",
-                      form.jiraBoardId === b.id && "bg-muted font-medium",
-                    )}
-                  >
-                    <span className="flex-1 truncate">{b.name}</span>
-                    <span className="text-[11px] text-muted-foreground">
-                      {b.projectKey ?? ""} · {b.type} · #{b.id}
-                    </span>
-                    {form.jiraBoardId === b.id && <CheckCircle2 className="size-4 text-primary" />}
-                  </button>
-                ))}
-              </div>
-            )}
+      <Section
+        icon={SquareKanban}
+        title="Tickets"
+        description={
+          form.tracker === "github"
+            ? "Issues (and draft issues) of a GitHub Project are the tickets – grouped by iteration if the project has an iteration field. The project's Status field follows the pipeline."
+            : "Tickets are loaded live from this Jira board, grouped by sprint."
+        }
+      >
+        <Field label="Ticket source">
+          <div className="inline-flex rounded-md border p-0.5">
+            {(["jira", "github"] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setForm((f) => ({ ...f, tracker: t }))}
+                className={cn("rounded px-3 py-1 text-sm", form.tracker === t ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted")}
+              >
+                {t === "jira" ? "Jira board" : "GitHub Project"}
+              </button>
+            ))}
           </div>
         </Field>
+
+        {form.tracker === "jira" ? (
+          <Field label="Board" hint={form.jiraBoardId ? `Selected: ${form.jiraBoardName || "Board"} (#${form.jiraBoardId})` : "Load the boards of your Jira connection to choose one."}>
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <Input value={boardFilter} onChange={(e) => setBoardFilter(e.target.value)} placeholder="Filter boards…" disabled={!boards} />
+                <Button variant="outline" onClick={loadBoards} disabled={loadingBoards}>
+                  {loadingBoards && <Loader2 className="animate-spin" />} Load boards
+                </Button>
+              </div>
+              {boards && (
+                <div className="max-h-56 overflow-y-auto rounded-md border">
+                  {filteredBoards.length === 0 && <p className="p-3 text-xs text-muted-foreground">No boards found.</p>}
+                  {filteredBoards.map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      onClick={() => setForm((f) => ({ ...f, jiraBoardId: b.id, jiraBoardName: b.name, name: f.name || b.name }))}
+                      className={cn(
+                        "flex w-full items-center gap-2 border-b px-3 py-1.5 text-left text-sm last:border-b-0 hover:bg-muted",
+                        form.jiraBoardId === b.id && "bg-muted font-medium",
+                      )}
+                    >
+                      <span className="flex-1 truncate">{b.name}</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {b.projectKey ?? ""} · {b.type} · #{b.id}
+                      </span>
+                      {form.jiraBoardId === b.id && <CheckCircle2 className="size-4 text-primary" />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </Field>
+        ) : (
+          <Field
+            label="GitHub Project"
+            hint={
+              form.githubProjectId
+                ? `Selected: ${form.githubProjectTitle || "GitHub Project"}${form.githubProjectUrl ? ` · ${form.githubProjectUrl}` : ""}`
+                : "Load the projects of the GitHub connection (Settings → GitHub). The token needs the project scope (classic token: project, or read:project for read-only) or the Projects permission."
+            }
+          >
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <Input value={ghFilter} onChange={(e) => setGhFilter(e.target.value)} placeholder="Filter projects…" disabled={!ghProjects} />
+                <Button variant="outline" onClick={() => void loadGithubProjects()} disabled={loadingGh}>
+                  {loadingGh && <Loader2 className="animate-spin" />} Load projects
+                </Button>
+              </div>
+              {ghProjects && (
+                <div className="max-h-56 overflow-y-auto rounded-md border">
+                  {filteredGh.length === 0 && <p className="p-3 text-xs text-muted-foreground">No projects found.</p>}
+                  {filteredGh.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => pickGithubProject(p)}
+                      className={cn(
+                        "flex w-full items-center gap-2 border-b px-3 py-1.5 text-left text-sm last:border-b-0 hover:bg-muted",
+                        form.githubProjectId === p.id && "bg-muted font-medium",
+                        p.closed && "opacity-60",
+                      )}
+                    >
+                      <span className="flex-1 truncate">{p.title}</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {p.owner} · #{p.number}
+                        {p.closed ? " · closed" : ""}
+                      </span>
+                      {form.githubProjectId === p.id && <CheckCircle2 className="size-4 text-primary" />}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {ghWarnings.length > 0 && <p className="text-[11px] text-amber-700 dark:text-amber-400">Not every organization could be read: {ghWarnings.join(" · ")}</p>}
+              <div className="flex gap-2">
+                <Input
+                  value={ghUrl}
+                  onChange={(e) => setGhUrl(e.target.value)}
+                  placeholder="…or paste the project URL, e.g. https://github.com/users/me/projects/2"
+                  className="text-xs"
+                />
+                <Button variant="secondary" onClick={() => void loadGithubProjects(ghUrl)} disabled={loadingGh || !ghUrl.trim()}>
+                  Use URL
+                </Button>
+              </div>
+            </div>
+          </Field>
+        )}
         <label className="flex cursor-pointer items-start gap-3 rounded-lg border p-3">
           <Switch checked={form.onlyMyTickets} onCheckedChange={(v) => setForm({ ...form, onlyMyTickets: v })} className="mt-0.5" />
           <span className="space-y-0.5">
@@ -347,7 +485,13 @@ function ProjectEditor({
               <UserRound className="size-3.5" /> Only my tickets
             </span>
             <span className="block text-[11px] text-muted-foreground">
-              Show only issues assigned to the Jira account of the connection (<code>assignee = currentUser()</code>). Can be toggled in the workspace.
+              {form.tracker === "github" ? (
+                <>Show only issues assigned to the GitHub account of the token. Can be toggled in the workspace.</>
+              ) : (
+                <>
+                  Show only issues assigned to the Jira account of the connection (<code>assignee = currentUser()</code>). Can be toggled in the workspace.
+                </>
+              )}
             </span>
           </span>
         </label>

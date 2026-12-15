@@ -1,5 +1,5 @@
 // SpecHub PoC data model.
-// Jira tickets are NOT persisted – they are always loaded live from Jira.
+// Tickets (Jira issues / GitHub issues) are NOT persisted – they are always loaded live from their tracker.
 
 generator client {
   provider = "prisma-client"
@@ -65,13 +65,17 @@ model Settings {
   updatedAt DateTime @updatedAt
 }
 
-/// A project = one Jira board + one or more GitHub / GitLab repositories. Belongs to exactly one workspace.
+/// A project = one ticket source (a Jira board or a GitHub Project) + one or more GitHub / GitLab repositories. Belongs to exactly one workspace.
 model Project {
   id            String  @id @default(cuid())
   name          String
   workspace     String  @default("dev") // "dev" (work) | "sihu" (private) – see src/lib/workspaces.ts
+  tracker       String  @default("jira") // where the tickets come from: "jira" (board) | "github" (GitHub Project v2 with issues)
   jiraBoardId   Int?
   jiraBoardName String?
+  githubProjectId    String? // GraphQL node id of the GitHub Project (v2), e.g. PVT_kwHO…
+  githubProjectTitle String?
+  githubProjectUrl   String?
   onlyMyTickets Boolean @default(true) // board filter: assignee = currentUser()
 
   createdAt DateTime @default(now())
@@ -102,13 +106,13 @@ model ProjectRepository {
   @@unique([projectId, provider, fullName])
 }
 
-/// One OpenSpec change per Jira ticket and project. The change can span several repositories of the project:
+/// One OpenSpec change per ticket (Jira issue or GitHub issue) and project. The change can span several repositories of the project:
 /// every affected repository gets its own openspec/changes/<changeId>/ (see ChangeRepo). repoProvider/repository
 /// name the primary repository (first target).
 model SpecChange {
   id                 String  @id @default(cuid())
   projectId          String
-  jiraIssueId        String
+  jiraIssueId        String // id of the ticket in its tracker (Jira issue id · GitHub issue / draft node id)
   issueKey           String
   changeId           String // OpenSpec change folder name, e.g. dev-142-api-key-management
   status             String  @default("GENERATING") // GENERATING | DRAFT | PUBLISHED | ERROR
@@ -130,7 +134,7 @@ model SpecChange {
   implStatus         String? // null | RUNNING | SUCCEEDED | ATTENTION | FAILED | CANCELLED
   implError          String?
 
-  jiraSynced         String? // last pipeline target pushed to Jira: inprogress | review | done (null = never synced)
+  jiraSynced         String? // last pipeline target pushed to the tracker (Jira status / GitHub Project status): inprogress | review | done (null = never synced)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

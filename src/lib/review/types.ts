@@ -167,8 +167,8 @@ export interface MergeRequestView {
   myState: MyReviewState;
   /** Set when the request is mine. */
   authorStatus: AuthorStatus | null;
-  /** The Jira ticket named in the branch (or title), if Jira is connected. */
-  ticket: { key: string; url: string } | null;
+  /** The ticket named in the branch (or title), linked through the owning project's ticket source (Jira / GitHub). */
+  ticket: { key: string; url: string; source: string } | null;
   files: MergeRequestFile[];
   reviews: ReviewSummaryView[];
 }

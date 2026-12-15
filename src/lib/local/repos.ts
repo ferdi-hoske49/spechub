@@ -21,7 +21,7 @@ interface GitOut {
 }
 
 /** git in the user's own clone. No prompts; `safe.directory=*` because the clone belongs to the host user, not to the container user. */
-function run(cwd: string, args: string[], opts: { allowFail?: boolean } = {}): Promise<GitOut> {
+function run(cwd: string, args: string[], opts: { allowFail?: boolean; env?: Record<string, string> } = {}): Promise<GitOut> {
   return new Promise((resolve, reject) => {
     execFile(
       "git",
@@ -30,7 +30,7 @@ function run(cwd: string, args: string[], opts: { allowFail?: boolean } = {}): P
         cwd,
         timeout: 120_000,
         maxBuffer: 32 * 1024 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
+        env: { ...process.env, ...opts.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
       },
       (err, stdout, stderr) => {
         const code = err ? (typeof (err as { code?: unknown }).code === "number" ? Number((err as { code: number }).code) : 1) : 0;
@@ -112,7 +112,7 @@ export async function findLocalRepo(fullName: string): Promise<{ dir: string; pr
   if (!root) return { dir: null, problem: "No local folder is configured for this workspace (Settings → Local repositories)." };
   const exists = await fs.stat(root).then((s) => s.isDirectory(), () => false);
   if (!exists) {
-    return { dir: null, problem: `The folder ${root} is not visible to SpecHub. When SpecHub runs in Docker, the folder has to be mounted (SPECHUB_REPOS_DIR in .env, see docker-compose.yml).` };
+    return { dir: null, problem: `The folder ${root} is not visible to SpecHub. When SpecHub runs in Docker, the folder has to be mounted (SPECHUB_REPOS_DIR or SPECHUB_EXTRA_REPOS_DIR in .env, see docker-compose.yml).` };
   }
   const wanted = fullName.toLowerCase();
   const matches = (await scanLocalRepos(root)).filter((r) => r.remotes.includes(wanted));
@@ -364,6 +364,103 @@ export async function pushFeatureBranch(opts: { dir: string; provider: ScmKind; 
   await run(dir, ["update-ref", `refs/remotes/origin/${branch}`, headSha], { allowFail: true });
   await run(dir, ["branch", `--set-upstream-to=origin/${branch}`, branch], { allowFail: true });
   return { pushed: ahead, headSha };
+}
+
+/* ------------------------------------------------------------------ */
+/* Merging the base branch in                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Who the merge commit is by: the identity git itself knows for the clone (its own config), else the owner of the
+ * configured token – inside the container the host's global git config (and its per-folder includes) is not available.
+ */
+async function commitIdentityEnv(dir: string, provider: ScmKind): Promise<Record<string, string>> {
+  if (await ok(dir, ["var", "GIT_COMMITTER_IDENT"])) return {};
+  const id = await (await scmFor(provider)).commitIdentity();
+  return { GIT_AUTHOR_NAME: id.name, GIT_AUTHOR_EMAIL: id.email, GIT_COMMITTER_NAME: id.name, GIT_COMMITTER_EMAIL: id.email };
+}
+
+export interface MergeBaseResult {
+  /** "merged" = merge commit · "fast-forward" = the branch had no own commits · "up-to-date" = nothing to merge. */
+  action: "merged" | "fast-forward" | "up-to-date";
+  /** Commits of the base branch that came in. */
+  commits: number;
+  headSha: string;
+}
+
+/**
+ * Brings the local feature branch up to date with its base branch: fetches both and merges origin/<base> into the
+ * branch (a merge, never a rebase – the branch is pushed already). Nothing is pushed; the push button does that.
+ * Checked out (clone or worktree): `git merge` in that working tree, refused with uncommitted changes to tracked files,
+ * aborted again on conflicts. Not checked out: the merge commit is built in memory and the branch ref moved, so the
+ * working tree of the clone is not touched. A local branch behind its remote is fast-forwarded first; a diverged one is refused.
+ */
+export async function mergeBaseIntoBranch(opts: { dir: string; provider: ScmKind; fullName: string; branch: string; baseBranch: string }): Promise<MergeBaseResult> {
+  const { provider, fullName } = opts;
+  const branch = safeBranch(opts.branch);
+  const baseBranch = safeBranch(opts.baseBranch);
+  if (branch === baseBranch) throw new AppError(`${branch} is the base branch itself.`);
+  const { dir } = await resolveWorktree(opts.dir, branch);
+  if (!(await ok(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]))) {
+    throw new AppError(`There is no local branch ${branch} in ${path.basename(dir)} – check it out first.`, 409);
+  }
+  const fetched = await fetchBranches(dir, provider, fullName, [branch, baseBranch], { force: true });
+  if (fetched.code !== 0) throw new AppError(`Could not reach the remote: ${redact(fetched.stderr).trim().slice(0, 500)}`, 502);
+  if (!(await ok(dir, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${baseBranch}`]))) {
+    throw new AppError(`The base branch ${baseBranch} does not exist on the remote.`, 404);
+  }
+
+  const cur = (await run(dir, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFail: true })).stdout.trim();
+  const checkedOut = cur === branch;
+  if (checkedOut) {
+    const dirty = (await run(dir, ["status", "--porcelain", "--untracked-files=no"])).stdout.trim();
+    if (dirty) throw new AppError(`${branch} has uncommitted changes in ${dir} – commit or stash them first (Claude Code may still be at it).`, 409);
+  }
+  const head = async () => (await run(dir, ["rev-parse", `refs/heads/${branch}`])).stdout.trim();
+  const base = `refs/remotes/origin/${baseBranch}`;
+
+  // Commits someone else pushed to the feature branch come first, else the push after the merge would be refused.
+  if (await ok(dir, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${branch}`])) {
+    const behind = await count(dir, `${branch}..origin/${branch}`);
+    if (behind > 0) {
+      if ((await count(dir, `origin/${branch}..${branch}`)) > 0) {
+        throw new AppError(
+          `The remote ${branch} has ${behind} commit${behind === 1 ? "" : "s"} your local branch lacks, and you have local commits too – merge origin/${branch} first (see the prompt for Claude Code).`,
+          409,
+          "BRANCH_DIVERGED",
+        );
+      }
+      if (checkedOut) await run(dir, [...NO_HOOKS, "merge", "--ff-only", `refs/remotes/origin/${branch}`]);
+      else await run(dir, ["update-ref", `refs/heads/${branch}`, `refs/remotes/origin/${branch}`, await head()]);
+    }
+  }
+
+  const before = await head();
+  const commits = await count(dir, `${before}..${base}`);
+  if (commits === 0) return { action: "up-to-date", commits: 0, headSha: before };
+  const message = `Merge branch '${baseBranch}' into ${branch}`;
+  const env = await commitIdentityEnv(dir, provider);
+  const fastForward = (await count(dir, `${base}..${before}`)) === 0;
+
+  if (checkedOut) {
+    const res = await run(dir, [...NO_HOOKS, "merge", "--no-edit", "--no-verify", "-m", message, base], { allowFail: true, env });
+    if (res.code !== 0) {
+      const files = (await run(dir, ["diff", "--name-only", "--diff-filter=U"], { allowFail: true })).stdout.split("\n").filter(Boolean);
+      await run(dir, ["merge", "--abort"], { allowFail: true });
+      if (files.length) throw new AppError(`Merging ${baseBranch} conflicts in ${files.join(", ")} – nothing was changed. Let Claude Code resolve it (Copy prompt).`, 409, "MERGE_CONFLICT");
+      throw new AppError(`git merge failed: ${redact(res.stderr || res.stdout).trim().slice(0, 600)}`, 502);
+    }
+  } else if (fastForward) {
+    await run(dir, ["update-ref", `refs/heads/${branch}`, base, before]);
+  } else {
+    const conflicts = await mergeConflicts(dir, before, base);
+    if (conflicts) throw new AppError(`Merging ${baseBranch} conflicts in ${conflicts.join(", ")} – nothing was changed. Let Claude Code resolve it (Copy prompt).`, 409, "MERGE_CONFLICT");
+    const tree = (await run(dir, ["merge-tree", "--write-tree", before, base])).stdout.split("\n")[0].trim();
+    const commit = (await run(dir, ["commit-tree", tree, "-p", before, "-p", base, "-m", message], { env })).stdout.trim();
+    await run(dir, ["update-ref", "-m", message, `refs/heads/${branch}`, commit, before]); // fails if the branch moved meanwhile
+  }
+  const headSha = await head();
+  return { action: fastForward ? "fast-forward" : "merged", commits, headSha };
 }
 
 /* ------------------------------------------------------------------ */

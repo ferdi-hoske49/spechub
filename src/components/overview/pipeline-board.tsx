@@ -32,6 +32,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { useWorkspace } from "@/components/workspace-provider";
 import { AuthorStateBadge, ProviderChip, ReviewStatusBadge, mrRef, timeAgo } from "@/components/reviews/review-meta";
 import { JiraStatusPill, SpecStatusBadge } from "@/components/status";
+import { TRACKER_LABEL } from "@/lib/tickets/types";
 import { api, fetcher } from "@/lib/client/api";
 import { cn } from "@/lib/utils";
 import { workspaceLabel } from "@/lib/workspaces";
@@ -182,7 +183,7 @@ export function PipelineBoard() {
           <FolderKanban className="size-8 text-muted-foreground" />
           <div>
             <p className="font-medium">No project in the {workspaceLabel(workspace)} workspace yet</p>
-            <p className="text-sm text-muted-foreground">Create a project with a Jira board and one or more repositories.</p>
+            <p className="text-sm text-muted-foreground">Create a project with a Jira board or a GitHub Project and one or more repositories.</p>
           </div>
           <Button asChild>
             <Link href="/settings/projects?id=new">Create project</Link>
@@ -443,7 +444,7 @@ function Card({ card, projectColor, onMove }: { card: OverviewCard; projectColor
         {card.jiraProblem && (
           <p className="flex items-start gap-1 text-[11px] text-amber-700 dark:text-amber-400" title={card.jiraProblem}>
             <AlertTriangle className="mt-0.5 size-3 shrink-0" />
-            <span className="line-clamp-2">Jira not updated: {card.jiraProblem}</span>
+            <span className="line-clamp-2">{TRACKER_LABEL[card.tracker ?? "jira"]} not updated: {card.jiraProblem}</span>
           </p>
         )}
         {card.prs.length > 0 && (
@@ -459,7 +460,7 @@ function Card({ card, projectColor, onMove }: { card: OverviewCard; projectColor
           href={card.jiraUrl}
           target="_blank"
           rel="noreferrer"
-          title={`Open ${card.issueKey} in Jira`}
+          title={`Open ${card.issueKey} in ${TRACKER_LABEL[card.tracker ?? "jira"]}`}
           className="absolute right-2 bottom-2 text-muted-foreground opacity-50 hover:opacity-100"
         >
           <ExternalLink className="size-3" />

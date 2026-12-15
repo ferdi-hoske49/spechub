@@ -1,3 +1,5 @@
+import type { TrackerKind } from "@/lib/tickets/types";
+
 export interface TicketSummary {
   id: string;
   key: string;
@@ -11,6 +13,7 @@ export interface TicketSummary {
   updated: string | null;
 }
 
+/** Ticket shapes of all trackers (Jira, GitHub Projects) – the names stem from Jira. */
 export type TicketGroupKind = "active" | "future" | "closed" | "backlog" | "board";
 
 export interface TicketGroup {
@@ -24,7 +27,9 @@ export interface TicketGroup {
 }
 
 export interface BoardTickets {
-  board: { id: number; name: string; type: string };
+  /** Jira: board id + type (scrum / kanban / simple) · GitHub: project number + type "github". */
+  board: { id: number | string; name: string; type: string; url?: string | null };
+  tracker: TrackerKind;
   groups: TicketGroup[];
   /** true = only issues assigned to the authenticated Jira account. */
   onlyMine: boolean;
@@ -34,7 +39,10 @@ export interface BoardTickets {
 }
 
 export interface TicketDetail extends TicketSummary {
+  tracker: TrackerKind;
   url: string;
+  /** GitHub: owner/repo of the issue (null for drafts and Jira tickets). */
+  repository?: string | null;
   description: string; // markdown
   acceptanceCriteria: string | null; // markdown
   acceptanceCriteriaField: string | null;

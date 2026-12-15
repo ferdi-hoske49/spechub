@@ -1,7 +1,7 @@
 import "server-only";
 import { db } from "@/lib/db";
 import { AppError } from "@/lib/errors";
-import { JiraClient } from "@/lib/jira/client";
+import { trackerForProject } from "@/lib/tickets/tracker";
 import { errorMessage } from "@/lib/errors";
 import {
   detectExisting,
@@ -287,7 +287,7 @@ export async function startGeneration(projectId: string, issueKey: string, repos
     return startRun(existing.id, "GENERATE");
   }
 
-  const jira = await JiraClient.fromSettings();
+  const jira = await trackerForProject(projectId);
   const ticket = await jira.getIssue(key);
   const change = await db.specChange.create({
     data: {
@@ -481,7 +481,7 @@ export async function importExisting(
   const { files, headSha } = await readRemoteDirectory(scm, target.fullName, source.ref, source.path);
   if (!files.length) throw new AppError(`No files found in ${source.path}@${source.ref}.`, 404);
 
-  const jira = await JiraClient.fromSettings();
+  const jira = await trackerForProject(projectId);
   const ticket = await jira.getIssue(key);
   const folder = source.path.split("/").pop()!;
   const change = await db.specChange.create({
@@ -538,7 +538,7 @@ async function createAdoptedChange(projectId: string, issueKey: string, picks: A
   const main = loaded.find((l) => l.files.length);
   if (!main) throw new AppError(`No files found in ${primary.specPath}@${primary.branch}.`, 404);
 
-  const ticket = await (await JiraClient.fromSettings()).getIssue(issueKey);
+  const ticket = await (await trackerForProject(projectId)).getIssue(issueKey);
   const now = new Date();
   const change = await db.specChange.create({
     data: {
@@ -635,8 +635,8 @@ async function requirePublished(projectId: string, issueKey: string) {
 /** Opens a draft pull/merge request per repository (or returns the existing one). */
 export async function createMergeRequests(projectId: string, issueKey: string) {
   const { change, rows } = await requirePublished(projectId, issueKey);
-  const jira = await JiraClient.fromSettings();
-  const ticket = await jira.getIssue(change.issueKey).catch(() => null);
+  const jira = await trackerForProject(projectId).catch(() => null);
+  const ticket = jira ? await jira.getIssue(change.issueKey).catch(() => null) : null;
   const out: { repository: string; url: string; number: number; created: boolean }[] = [];
   for (const row of rows) {
     const scm = await scmFor(changeRepoRef(row).provider);
@@ -648,8 +648,13 @@ export async function createMergeRequests(projectId: string, issueKey: string) {
       const what = proposal.match(/##\s+What Changes\s*\n([\s\S]*?)(\n##\s|$)/)?.[1]?.trim();
       const tasks = await repoTasks({ provider: changeRepoRef(row).provider, fullName: row.fullName, branch: row.branch!, changeId: change.changeId }).catch(() => null);
       const siblings = rows.filter((x) => x !== row).map((x) => `- ${SCM_LABEL[changeRepoRef(x).provider]} ${x.fullName} (${x.branch})`);
+      const source = jira?.kind === "github" ? "Issue" : "Jira";
+      // A GitHub issue is closed by the pull request when it is the only one of the ticket (the project's workflow then sets Done).
+      const issueNumber = ticket?.tracker === "github" && ticket.repository ? ticket.url.match(/\/issues\/(\d+)/)?.[1] : null;
+      const closes = issueNumber && rows.length === 1 && changeRepoRef(row).provider === "github" ? `Closes ${ticket!.repository}#${issueNumber}` : "";
       const body = [
-        ticket ? `Jira: [${ticket.key}](${ticket.url}) – ${ticket.summary}` : `Jira: ${change.issueKey}`,
+        ticket ? `${source}: [${ticket.key}](${ticket.url}) – ${ticket.summary}` : `${source}: ${change.issueKey}`,
+        closes,
         `OpenSpec change: \`openspec/changes/${change.changeId}/\``,
         why ? `\n## Why\n${why}` : "",
         what ? `\n## What changes\n${what}` : "",

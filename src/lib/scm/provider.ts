@@ -24,6 +24,8 @@ export interface ScmProvider {
   validatePath(fullName: string): void;
   /** Login / username of the token owner. */
   whoami(): Promise<string>;
+  /** Name and e-mail of the token owner, for commits SpecHub makes in a local clone (e.g. merging the base branch in). */
+  commitIdentity(): Promise<{ name: string; email: string }>;
   getRepo(fullName: string): Promise<ScmRepoInfo>;
   /** Repositories the token can access (for pickers). */
   listRepositories(): Promise<ScmRepoInfo[]>;

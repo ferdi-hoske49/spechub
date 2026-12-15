@@ -12,6 +12,7 @@ import { Switch } from "@/components/ui/switch";
 import { JiraStatusPill, SpecStatusBadge } from "@/components/status";
 import { cn } from "@/lib/utils";
 import type { BoardTickets, TicketGroup, TicketSummary } from "@/lib/jira/types";
+import { TRACKER_LABEL } from "@/lib/tickets/types";
 import type { ChangeSummary } from "@/lib/specs/types";
 import type { ProjectView } from "@/lib/projects";
 import type { TicketStage } from "@/components/workspace/workspace";
@@ -73,7 +74,8 @@ export function TicketSidebar({ stage, projects, project, onSelectProject, onOnl
       .filter((g) => g.issues.length > 0);
   }, [data, query, stage, changeMap]);
 
-  const noBoard = error && /No Jira board/i.test(error.message);
+  const noBoard = error && /No (Jira board|GitHub Project) selected/i.test(error.message);
+  const source = TRACKER_LABEL[project.tracker];
   const notConfigured = error && /not configured/i.test(error.message);
   const total = groups.reduce((n, g) => n + g.issues.length, 0);
 
@@ -99,7 +101,7 @@ export function TicketSidebar({ stage, projects, project, onSelectProject, onOnl
               <Settings />
             </Link>
           </Button>
-          <Button variant="ghost" size="icon-sm" onClick={onRefresh} disabled={loading} title="Reload tickets from Jira">
+          <Button variant="ghost" size="icon-sm" onClick={onRefresh} disabled={loading} title={`Reload tickets from ${source}`}>
             <RefreshCw className={cn(loading && "animate-spin")} />
           </Button>
         </div>
@@ -109,9 +111,9 @@ export function TicketSidebar({ stage, projects, project, onSelectProject, onOnl
               ? `${data.board.name} · ${total} ticket${total === 1 ? "" : "s"} · ${new Date(data.loadedAt).toLocaleTimeString()}`
               : loading
                 ? "Loading…"
-                : project.jiraBoardName}
+                : project.boardName}
           </span>
-          <label className="flex shrink-0 cursor-pointer items-center gap-1.5" title="Only issues assigned to your Jira account (assignee = currentUser())">
+          <label className="flex shrink-0 cursor-pointer items-center gap-1.5" title={project.tracker === "github" ? "Only issues assigned to the GitHub account of the token" : "Only issues assigned to your Jira account (assignee = currentUser())"}>
             <UserRound className="size-3" /> Only mine
             <Switch size="sm" checked={project.onlyMyTickets} onCheckedChange={onOnlyMineChange} />
           </label>
@@ -134,7 +136,11 @@ export function TicketSidebar({ stage, projects, project, onSelectProject, onOnl
         {error && !data && (
           <div className="space-y-3 p-4 text-sm">
             <p className="text-muted-foreground">
-              {noBoard ? "Select a Jira board for this project to see tickets." : notConfigured ? "Connect Jira in Settings to see tickets." : error.message}
+              {noBoard
+                ? `Select a ${project.tracker === "github" ? "GitHub Project" : "Jira board"} for this project to see tickets.`
+                : notConfigured
+                  ? `Connect ${source} in Settings to see tickets.`
+                  : error.message}
             </p>
             <Button asChild size="sm" variant="outline">
               <Link href={noBoard ? `/settings/projects?id=${encodeURIComponent(project.id)}` : "/settings"}>

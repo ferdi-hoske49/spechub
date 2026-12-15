@@ -3,6 +3,7 @@ import type { SpecStatus } from "@/lib/specs/types";
 import type { ScmKind } from "@/lib/scm/types";
 import type { AuthorStatus, MyReviewState, ReviewBadge } from "@/lib/review/types";
 import type { WorkspaceId } from "@/lib/workspaces";
+import type { TrackerKind } from "@/lib/tickets/types";
 
 /**
  * Stages of a ticket: ticket → specs → implement → review → pull request → done (merged).
@@ -60,8 +61,10 @@ export interface OverviewCard {
   derivedStage: Stage;
   /** The ticket was moved by hand (and the derived stage has not changed since). */
   manual: boolean;
-  /** Link to the ticket in Jira. */
+  /** Link to the ticket in its tracker (Jira / GitHub). */
   jiraUrl: string | null;
+  /** Ticket source of the card's project (set for every card of a project). */
+  tracker?: TrackerKind;
   specStatus: SpecStatus | null;
   /** Task progress (tasks.md) summed over the change's repositories; humanOpen = open `[human]` tasks (the developer's part). */
   tasks: { complete: number; total: number; humanOpen: number } | null;
@@ -86,6 +89,7 @@ export interface OverviewCard {
 export interface OverviewProject {
   id: string;
   name: string;
+  tracker: TrackerKind;
   /** Jira could not be loaded (cards of tickets that already have specs are still shown). */
   error: string | null;
 }

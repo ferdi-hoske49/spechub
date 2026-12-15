@@ -14,7 +14,7 @@ export const COLUMN: Record<Stage, { label: string; description: string; icon: L
   done: { label: "Merged", description: "Done", icon: GitMerge, accent: "text-muted-foreground" },
 };
 
-/** Moves a ticket to another stage of the board by hand (Jira follows) or back to automatic; reports the outcome as a toast. */
+/** Moves a ticket to another stage of the board by hand (Jira / the GitHub Project status follows) or back to automatic; reports the outcome as a toast. */
 export async function moveTicketStage(t: { projectId: string; issueKey: string; stage: Stage | "auto"; baseStage: Stage }): Promise<boolean> {
   const base = `/api/projects/${encodeURIComponent(t.projectId)}/tickets/${encodeURIComponent(t.issueKey)}/stage`;
   try {
@@ -23,7 +23,7 @@ export async function moveTicketStage(t: { projectId: string; issueKey: string; 
       toast.success(`${t.issueKey}: back to automatic`);
     } else {
       const r = await api<{ jira: { ok: boolean; error?: string; skipped?: string } }>(base, { method: "POST", json: { stage: t.stage, baseStage: t.baseStage } });
-      if (!r.jira.ok) toast.warning(`${t.issueKey} moved on the board, but Jira was not updated: ${r.jira.error}`, { duration: 12_000 });
+      if (!r.jira.ok) toast.warning(`${t.issueKey} moved on the board, but the ticket status was not updated: ${r.jira.error}`, { duration: 12_000 });
       else toast.success(`${t.issueKey} → ${COLUMN[t.stage].label}${r.jira.skipped ? ` (${r.jira.skipped})` : ""}`);
     }
     return true;

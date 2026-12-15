@@ -201,7 +201,7 @@ export class JiraClient {
       });
     }
 
-    return { board, groups, onlyMine: !!opts.onlyMine, loadedAt: new Date().toISOString() };
+    return { board, tracker: "jira", groups, onlyMine: !!opts.onlyMine, loadedAt: new Date().toISOString() };
   }
 
   /** Current status of an issue (name + category: new | indeterminate | done). */
@@ -253,6 +253,7 @@ export class JiraClient {
     const comments: any[] = f.comment?.comments ?? [];
     return {
       ...toSummary(issue),
+      tracker: "jira",
       url: `${this.cfg.baseUrl}/browse/${issue.key}`,
       description: jiraWikiToMarkdown(fieldToString(f.description)),
       acceptanceCriteria,
@@ -350,10 +351,12 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 export function ticketToPromptText(t: TicketDetail): string {
   const parts = [
     `# ${t.key}: ${t.summary}`,
-    `Type: ${t.issueType} | Status: ${t.status}${t.priority ? ` | Priority: ${t.priority}` : ""}${t.sprint ? ` | Sprint: ${t.sprint}` : ""}`,
+    `Source: ${t.tracker === "github" ? "GitHub issue" : "Jira ticket"}${t.repository ? ` in ${t.repository}` : ""}`,
+    `Type: ${t.issueType} | Status: ${t.status}${t.priority ? ` | Priority: ${t.priority}` : ""}${t.sprint ? ` | ${t.tracker === "github" ? "Iteration" : "Sprint"}: ${t.sprint}` : ""}`,
+    t.assignee ? `Assignee: ${t.assignee}` : "",
     t.labels.length ? `Labels: ${t.labels.join(", ")}` : "",
     t.components.length ? `Components: ${t.components.join(", ")}` : "",
-    t.fixVersions.length ? `Fix versions: ${t.fixVersions.join(", ")}` : "",
+    t.fixVersions.length ? `${t.tracker === "github" ? "Milestone" : "Fix versions"}: ${t.fixVersions.join(", ")}` : "",
     t.parent ? `Parent: ${t.parent.key} (${t.parent.issueType}) – ${t.parent.summary}` : "",
     `URL: ${t.url}`,
     "",
@@ -364,7 +367,7 @@ export function ticketToPromptText(t: TicketDetail): string {
     t.acceptanceCriteria || "_(no dedicated acceptance criteria field – check the description)_",
   ];
   if (t.subtasks.length) {
-    parts.push("", "## Sub-tasks", ...t.subtasks.map((s) => `- ${s.key} [${s.status}] ${s.summary}`));
+    parts.push("", t.tracker === "github" ? "## Sub-issues" : "## Sub-tasks", ...t.subtasks.map((s) => `- ${s.key} [${s.status}] ${s.summary}`));
   }
   if (t.links.length) {
     parts.push("", "## Linked issues", ...t.links.map((l) => `- ${l.direction} ${l.key} [${l.status}] ${l.summary}`));

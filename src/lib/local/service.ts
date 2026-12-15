@@ -5,7 +5,7 @@ import { AppError } from "@/lib/errors";
 import { findChange } from "@/lib/specs/service";
 import { changeRepoKey, changeRepoRef, specRepos } from "@/lib/specs/repos";
 import { getLocalReposDir } from "@/lib/settings";
-import { checkConflicts, checkoutFeatureBranch, findLocalRepo, openSpecApplyCommand, pushFeatureBranch, readCheckout, repoTasks } from "./repos";
+import { checkConflicts, checkoutFeatureBranch, findLocalRepo, mergeBaseIntoBranch, openSpecApplyCommand, pushFeatureBranch, readCheckout, repoTasks } from "./repos";
 import { parseTasks, setTaskDone } from "./tasks";
 import type { ImplementLocalView, RepoLocalView, TasksView } from "./types";
 
@@ -65,6 +65,11 @@ export async function checkoutChangeRepo(projectId: string, issueKey: string, re
 /** Pushes the commits Claude Code made on the feature branch (fast-forward only). */
 export async function pushChangeRepo(projectId: string, issueKey: string, repoKey: string) {
   return pushFeatureBranch(await changeRepo(projectId, issueKey, repoKey));
+}
+
+/** Merges the current base branch into the local feature branch (not pushed). */
+export async function mergeBaseChangeRepo(projectId: string, issueKey: string, repoKey: string) {
+  return mergeBaseIntoBranch(await changeRepo(projectId, issueKey, repoKey));
 }
 
 /** Merge conflict check of the feature branch against its base branch. */

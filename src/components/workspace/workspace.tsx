@@ -107,7 +107,7 @@ export function Workspace({ stage }: { stage: TicketStage }) {
         <FolderKanban className="size-8 text-muted-foreground" />
         <div>
           <p className="font-medium">No project in the {workspaceLabel(workspace)} workspace yet</p>
-          <p className="text-sm text-muted-foreground">Create a project with a Jira board and one or more GitHub or GitLab repositories.</p>
+          <p className="text-sm text-muted-foreground">Create a project with a Jira board or a GitHub Project and one or more GitHub or GitLab repositories.</p>
         </div>
         <Button asChild>
           <Link href="/settings/projects?id=new">Create project</Link>
@@ -145,7 +145,7 @@ export function Workspace({ stage }: { stage: TicketStage }) {
               <p className="font-medium text-foreground">Select a ticket</p>
               <p className="text-sm">
                 {stage === "specs"
-                  ? "Pick a Jira ticket on the left to view its details and generate OpenSpec specs."
+                  ? "Pick a ticket on the left to view its details and generate OpenSpec specs."
                   : "Pick a ticket with published specs on the left to let Claude Code implement it."}
               </p>
             </div>

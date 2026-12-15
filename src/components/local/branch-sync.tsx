@@ -19,6 +19,8 @@ interface Props {
   /** POST endpoints and the body they take (identifies the repository / request). */
   pushUrl: string;
   conflictsUrl: string;
+  /** Merges the base branch into the local branch. */
+  mergeUrl: string;
   body: Record<string, unknown>;
   /** After a push: reload what depends on the remote branch. */
   onPushed: () => void;
@@ -56,8 +58,9 @@ function conflictPrompt(branch: string, baseBranch: string, check: ConflictCheck
  * Follows the branch Claude Code works on: offers to push new commits (fast-forward only) and checks whether the branch
  * still merges cleanly into its base branch. The check reruns whenever the branch head moves.
  */
-export function BranchSync({ local, branch, baseBranch, repoName, pushUrl, conflictsUrl, body, onPushed }: Props) {
+export function BranchSync({ local, branch, baseBranch, repoName, pushUrl, conflictsUrl, mergeUrl, body, onPushed }: Props) {
   const [pushing, setPushing] = useState(false);
+  const [merging, setMerging] = useState(false);
   const bodyKey = JSON.stringify(body);
   const check = useSWR<ConflictCheck>(
     local.headSha ? ["conflicts", conflictsUrl, bodyKey, local.headSha] : null,
@@ -86,6 +89,24 @@ export function BranchSync({ local, branch, baseBranch, repoName, pushUrl, confl
       onPushed(); // the fetch may have revealed new remote commits
     } finally {
       setPushing(false);
+    }
+  };
+
+  const mergeBase = async () => {
+    setMerging(true);
+    try {
+      const r = await api<{ action: "merged" | "fast-forward" | "up-to-date"; commits: number }>(mergeUrl, { method: "POST", json: body });
+      toast.success(
+        r.action === "up-to-date"
+          ? `${branch} is already up to date with ${baseBranch}`
+          : `${plural(r.commits, "commit")} of ${baseBranch} merged into ${branch}${r.action === "fast-forward" ? " (fast-forward)" : ""} – push to update the remote branch`,
+      );
+    } catch (err) {
+      toast.error((err as Error).message, { duration: 12_000 });
+    } finally {
+      setMerging(false);
+      onPushed(); // reload the checkout: new head, commits ahead
+      void check.mutate();
     }
   };
 
@@ -194,6 +215,21 @@ export function BranchSync({ local, branch, baseBranch, repoName, pushUrl, confl
           )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          {c && c.behindBase > 0 && c.conflicts.length === 0 && local.branchLocal && !(c.remote && local.ahead > 0) && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void mergeBase()}
+              disabled={merging || (local.checkedOut && local.dirty)}
+              title={
+                local.checkedOut && local.dirty
+                  ? "Uncommitted changes to tracked files – commit or stash them first"
+                  : `git merge origin/${baseBranch} into the local ${branch} (merge, no rebase) – push afterwards`
+              }
+            >
+              {merging ? <Loader2 className="animate-spin" /> : <GitMerge />} Merge {baseBranch} into branch
+            </Button>
+          )}
           {c && (hasConflicts || c.remote) && (
             <Button size="sm" variant="outline" onClick={() => void copyPrompt(c)} title="Copy a prompt that lets Claude Code merge and resolve the conflicts">
               <ClipboardCopy /> Copy prompt for Claude Code

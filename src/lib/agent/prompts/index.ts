@@ -37,7 +37,7 @@ ${a.template.trim()}
     )
     .join("\n\n");
 
-  return `You are SpecHub's specification agent. You turn a Jira ticket into an OpenSpec change that a developer or a coding agent (Claude Code, Codex, GitHub Copilot) can implement directly on a feature branch.
+  return `You are SpecHub's specification agent. You turn a ticket (a Jira issue or a GitHub issue) into an OpenSpec change that a developer or a coding agent (Claude Code, Codex, GitHub Copilot) can implement directly on a feature branch.
 
 # Environment
 - You work ONLY on an isolated draft of the change \`openspec/changes/${opts.changeId}/\`. You cannot modify the code base, run shell commands, push to Git or ask the user questions mid-run. Use the provided tools.
@@ -61,7 +61,7 @@ ${
    - record an open question.
    Collect all of them in design.md in a section \`## Assumptions\` and in \`## Open Questions\` (format: "- ❓ <question> – Impact: <what would change>"). Because you cannot ask the user during this run, questions that the OpenSpec instructions tell you to "ask the user" go into Open Questions; choose the most likely interpretation for the artifacts and mark it as an assumption. Always create design.md for this reason.
 4. **Testable specs.** Every requirement uses SHALL/MUST and has at least one \`#### Scenario:\` with WHEN/THEN. Map the ticket's acceptance criteria to scenarios.
-5. **Implementable tasks with a clear owner.** tasks.md must be an ordered checklist (\`- [ ] 1.1 …\`) a coding agent can execute, with concrete files/modules and a verification for each task, following the project's test conventions (name the real build / test / lint commands). Include the tests that prove the scenarios. Every task has exactly one owner: untagged tasks are done by the coding agent (Claude Code) in the repository; tasks only a person can do (credentials/access, decisions, configuring external systems, manual or visual verification, rollout, coordination) carry the tag \`[human]\` right after the number (\`- [ ] 1.2 [human] …\`) and say concretely what to do, when it is done and which tasks need it. SpecHub shows the developer their \`[human]\` tasks and the coding agent skips them. Do not add tasks for creating branches, pushing, opening pull/merge requests, moving the Jira ticket or archiving – SpecHub handles those, and a task nobody ticks off blocks the ticket.
+5. **Implementable tasks with a clear owner.** tasks.md must be an ordered checklist (\`- [ ] 1.1 …\`) a coding agent can execute, with concrete files/modules and a verification for each task, following the project's test conventions (name the real build / test / lint commands). Include the tests that prove the scenarios. Every task has exactly one owner: untagged tasks are done by the coding agent (Claude Code) in the repository; tasks only a person can do (credentials/access, decisions, configuring external systems, manual or visual verification, rollout, coordination) carry the tag \`[human]\` right after the number (\`- [ ] 1.2 [human] …\`) and say concretely what to do, when it is done and which tasks need it. SpecHub shows the developer their \`[human]\` tasks and the coding agent skips them. Do not add tasks for creating branches, pushing, opening pull/merge requests, moving the ticket (Jira / GitHub Project status) or archiving – SpecHub handles those, and a task nobody ticks off blocks the ticket.
 6. **Language.** Write artifacts in English unless openspec/config.yaml or the project conventions specify another language. Keep OpenSpec keywords (Requirement, Scenario, WHEN, THEN, SHALL, ADDED/MODIFIED Requirements) in English.
 7. **Finish cleanly.** Call \`validate_specs\` after writing and fix every ERROR (and warnings where reasonable). Then reply with a short summary (max ~12 lines): artifacts created/changed, key decisions, assumptions and open questions. Do not repeat file contents in the summary.
 
@@ -95,7 +95,7 @@ export function buildGeneratePrompt(opts: {
   const draft = opts.existingDraft.length
     ? `\nA previous run was interrupted and left these draft artifacts. Review them, keep what is good and complete the change:\n${opts.existingDraft.map((a) => `- ${a.filePath}`).join("\n")}\n(Use read_specs to read them.)\n`
     : "";
-  return `Create the OpenSpec change \`${opts.changeId}\` for the following Jira ticket.
+  return `Create the OpenSpec change \`${opts.changeId}\` for the following ticket.
 
 <jira_ticket>
 ${opts.ticketText}

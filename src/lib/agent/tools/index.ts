@@ -2,7 +2,7 @@ import "server-only";
 import path from "node:path";
 import fs from "node:fs/promises";
 import { z } from "zod";
-import type { JiraClient } from "@/lib/jira/client";
+import type { TicketTracker } from "@/lib/tickets/tracker";
 import { ticketToPromptText } from "@/lib/jira/client";
 import type { TicketDetail } from "@/lib/jira/types";
 import type { RepoWorkspace } from "@/lib/repo/workspace";
@@ -44,7 +44,8 @@ export interface ToolContext {
   changeId: string;
   runId: string;
   ticket: TicketDetail;
-  jira: JiraClient;
+  /** Ticket source of the project (Jira board or GitHub Project). */
+  jira: TicketTracker;
   /** First entry = primary repository. */
   repos: ToolRepo[];
   onFile: (repo: ToolRepo, path: string, action: ArtifactAction) => void;
@@ -115,11 +116,13 @@ export function createTools(ctx: ToolContext): ToolDef[] {
   const tools = [
     tool({
       name: "get_jira_issue",
-      label: "Read Jira issue",
+      label: ctx.jira.kind === "github" ? "Read GitHub issue" : "Read Jira issue",
       description:
-        "Read a Jira issue. Without a key it returns the ticket this change is created for. Use a key to read parent, linked or related issues for more context.",
+        ctx.jira.kind === "github"
+          ? "Read a GitHub issue (the project's ticket source). Without a key it returns the ticket this change is created for. Use a key (e.g. SHOP-17, or owner/repo#17) to read parent, sub- or related issues for more context."
+          : "Read a Jira issue. Without a key it returns the ticket this change is created for. Use a key to read parent, linked or related issues for more context.",
       shape: {
-        key: z.string().describe("Issue key, e.g. DEV-17. Omit for the current ticket.").optional(),
+        key: z.string().describe(ctx.jira.kind === "github" ? "Issue key, e.g. SHOP-17 or owner/repo#17. Omit for the current ticket." : "Issue key, e.g. DEV-17. Omit for the current ticket.").optional(),
       },
       execute: async ({ key }) => {
         const t = !key || key.toUpperCase() === ctx.ticket.key.toUpperCase() ? ctx.ticket : await ctx.jira.getIssue(key);

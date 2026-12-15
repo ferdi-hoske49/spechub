@@ -17,7 +17,7 @@ export const POST = json(async (req: Request) => {
   if (!root) throw new AppError("Enter a folder first.");
   const exists = await fs.stat(root).then((s) => s.isDirectory(), () => false);
   if (!exists) {
-    throw new AppError(`The folder ${root} is not visible to SpecHub. When SpecHub runs in Docker, mount it (SPECHUB_REPOS_DIR in .env, see docker-compose.yml) and use the same absolute path here.`, 404);
+    throw new AppError(`The folder ${root} is not visible to SpecHub. When SpecHub runs in Docker, mount it (SPECHUB_REPOS_DIR or SPECHUB_EXTRA_REPOS_DIR in .env, see docker-compose.yml) and use the same absolute path here.`, 404);
   }
   const repos = await scanLocalRepos(root, { force: true });
   return { root, repos: repos.map((r) => ({ dir: r.dir, remotes: r.remotes })) };

@@ -5,6 +5,7 @@ import { normalizeRepoPath } from "@/lib/scm/normalize";
 import type { Project, ProjectRepository } from "@/generated/prisma/client";
 import { isScmKind, SCM_LABEL, type RepoKey, type ScmKind } from "@/lib/scm/types";
 import { isWorkspaceId, workspaceOf, type WorkspaceId } from "@/lib/workspaces";
+import { isTrackerKind, type TrackerKind } from "@/lib/tickets/types";
 
 export interface ProjectRepositoryView {
   provider: ScmKind;
@@ -20,8 +21,15 @@ export interface ProjectView {
   id: string;
   name: string;
   workspace: WorkspaceId;
+  /** Where the tickets come from: a Jira board or a GitHub Project (v2). */
+  tracker: TrackerKind;
   jiraBoardId: number | null;
   jiraBoardName: string;
+  githubProjectId: string | null;
+  githubProjectTitle: string;
+  githubProjectUrl: string;
+  /** Name of the selected board / GitHub Project ("" = none selected). */
+  boardName: string;
   onlyMyTickets: boolean;
   /** Ordered; the first repository is the default target for new specs. */
   repositories: ProjectRepositoryView[];
@@ -33,8 +41,12 @@ export interface ProjectView {
 export interface ProjectInput {
   name?: string;
   workspace?: string;
+  tracker?: string;
   jiraBoardId?: number | null;
   jiraBoardName?: string | null;
+  githubProjectId?: string | null;
+  githubProjectTitle?: string | null;
+  githubProjectUrl?: string | null;
   onlyMyTickets?: boolean;
   /** Replaces the full repository list (order = priority). */
   repositories?: { provider?: ScmKind; fullName: string; baseBranch?: string; setupCommand?: string | null; checkCommands?: string | null }[];
@@ -46,12 +58,18 @@ const GITHUB_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const GITLAB_RE = /^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)+$/;
 
 function toView(p: ProjectWithRepos): ProjectView {
+  const tracker: TrackerKind = isTrackerKind(p.tracker) ? p.tracker : "jira";
   return {
     id: p.id,
     name: p.name,
     workspace: workspaceOf(p.workspace),
+    tracker,
     jiraBoardId: p.jiraBoardId,
     jiraBoardName: p.jiraBoardName ?? "",
+    githubProjectId: p.githubProjectId ?? null,
+    githubProjectTitle: p.githubProjectTitle ?? "",
+    githubProjectUrl: p.githubProjectUrl ?? "",
+    boardName: tracker === "github" ? (p.githubProjectId ? p.githubProjectTitle || "GitHub Project" : "") : p.jiraBoardId ? p.jiraBoardName || `Board #${p.jiraBoardId}` : "",
     onlyMyTickets: p.onlyMyTickets,
     repositories: [...p.repositories]
       .sort((a, b) => a.position - b.position)
@@ -128,6 +146,17 @@ function projectData(input: ProjectInput) {
   }
   if (input.jiraBoardId !== undefined) data.jiraBoardId = input.jiraBoardId === null ? null : Number(input.jiraBoardId) || null;
   if (input.jiraBoardName !== undefined) data.jiraBoardName = input.jiraBoardName?.trim() || null;
+  if (input.tracker !== undefined) {
+    if (!isTrackerKind(input.tracker)) throw new AppError(`Unknown ticket source "${input.tracker}".`);
+    data.tracker = input.tracker;
+  }
+  if (input.githubProjectId !== undefined) {
+    const id = input.githubProjectId?.trim() || null;
+    if (id && !/^[A-Za-z0-9_=-]+$/.test(id)) throw new AppError("Invalid GitHub Project id.");
+    data.githubProjectId = id;
+  }
+  if (input.githubProjectTitle !== undefined) data.githubProjectTitle = input.githubProjectTitle?.trim().slice(0, 200) || null;
+  if (input.githubProjectUrl !== undefined) data.githubProjectUrl = input.githubProjectUrl?.trim().slice(0, 500) || null;
   if (input.onlyMyTickets !== undefined) data.onlyMyTickets = !!input.onlyMyTickets;
   return data;
 }

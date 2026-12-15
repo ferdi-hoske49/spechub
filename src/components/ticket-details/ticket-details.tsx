@@ -40,6 +40,7 @@ import { api, fetcher } from "@/lib/client/api";
 import { useRunEvents } from "@/hooks/use-run-events";
 import { cn } from "@/lib/utils";
 import type { TicketDetail } from "@/lib/jira/types";
+import { TRACKER_LABEL } from "@/lib/tickets/types";
 import type { SpecChangeView, ValidationView } from "@/lib/specs/types";
 import type { ProjectView } from "@/lib/projects";
 import { SCM_LABEL, type ExistingDetection, type ScmKind } from "@/lib/scm/types";
@@ -70,7 +71,7 @@ export function TicketDetails({
   issueKey: string;
   onChangesUpdated: () => void;
 }) {
-  const ticketUrl = `/api/jira/issues/${encodeURIComponent(issueKey)}`;
+  const ticketUrl = `/api/projects/${encodeURIComponent(project.id)}/tickets/${encodeURIComponent(issueKey)}`;
   const specUrl = `/api/projects/${encodeURIComponent(project.id)}/tickets/${encodeURIComponent(issueKey)}/spec`;
 
   const ticketQ = useSWR<TicketDetail>(ticketUrl, fetcher, { revalidateOnFocus: false });
@@ -222,7 +223,7 @@ export function TicketDetails({
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <TicketStageMenu projectId={project.id} issueKey={issueKey} onMoved={() => void Promise.all([ticketQ.mutate(), onChangesUpdated()])} />
-            <Button variant="outline" size="sm" onClick={() => void Promise.all([ticketQ.mutate(), specQ.mutate(), existingQ.mutate()])} title="Reload ticket from Jira">
+            <Button variant="outline" size="sm" onClick={() => void Promise.all([ticketQ.mutate(), specQ.mutate(), existingQ.mutate()])} title={`Reload ticket from ${TRACKER_LABEL[project.tracker]}`}>
               <RefreshCw className={cn(ticketQ.isValidating && "animate-spin")} /> Refresh
             </Button>
           </div>
@@ -778,7 +779,11 @@ function TicketContent({ ticket }: { ticket: TicketDetail }) {
           {ticket.acceptanceCriteria ? (
             <Markdown>{ticket.acceptanceCriteria}</Markdown>
           ) : (
-            <p className="text-sm text-muted-foreground">No dedicated acceptance criteria field found – the agent will derive them from the description.</p>
+            <p className="text-sm text-muted-foreground">
+              {ticket.tracker === "github"
+                ? "No “Acceptance criteria” section in the issue description – the agent will derive them from the description."
+                : "No dedicated acceptance criteria field found – the agent will derive them from the description."}
+            </p>
           )}
         </section>
         {ticket.comments.length > 0 && (
@@ -798,13 +803,14 @@ function TicketContent({ ticket }: { ticket: TicketDetail }) {
         )}
       </div>
       <aside className="space-y-4 text-sm">
+        {ticket.repository && <Meta label="Repository" value={ticket.repository} />}
         <Meta label="Labels" value={ticket.labels.join(", ")} />
-        <Meta label="Components" value={ticket.components.join(", ")} />
-        <Meta label="Fix versions" value={ticket.fixVersions.join(", ")} />
+        {ticket.tracker !== "github" && <Meta label="Components" value={ticket.components.join(", ")} />}
+        <Meta label={ticket.tracker === "github" ? "Milestone" : "Fix versions"} value={ticket.fixVersions.join(", ")} />
         <Meta label="Parent" value={ticket.parent ? `${ticket.parent.key} – ${ticket.parent.summary}` : ""} />
         {ticket.links.length > 0 && (
           <div>
-            <div className="mb-1 text-xs font-medium text-muted-foreground">Linked issues</div>
+            <div className="mb-1 text-xs font-medium text-muted-foreground">{ticket.tracker === "github" ? "Linked pull requests" : "Linked issues"}</div>
             <ul className="space-y-1 text-xs">
               {ticket.links.map((l, i) => (
                 <li key={i}>
@@ -816,7 +822,7 @@ function TicketContent({ ticket }: { ticket: TicketDetail }) {
         )}
         {ticket.subtasks.length > 0 && (
           <div>
-            <div className="mb-1 text-xs font-medium text-muted-foreground">Sub-tasks</div>
+            <div className="mb-1 text-xs font-medium text-muted-foreground">{ticket.tracker === "github" ? "Sub-issues" : "Sub-tasks"}</div>
             <ul className="space-y-1 text-xs">
               {ticket.subtasks.map((s) => (
                 <li key={s.key}>

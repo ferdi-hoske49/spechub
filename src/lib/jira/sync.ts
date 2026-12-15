@@ -4,10 +4,10 @@ import { ConfigError, errorMessage } from "@/lib/errors";
 import { currentWorkspace } from "@/lib/workspace-context";
 import { getJiraSyncConfig, type JiraSyncConfig } from "@/lib/settings";
 import type { Stage } from "@/lib/overview/types";
-import { JiraClient } from "./client";
+import { trackerForProject, type TicketTracker } from "@/lib/tickets/tracker";
 
 /**
- * Jira follows the pipeline: specs published / implementing → In Progress · implemented or PR open → Review · merged → Done.
+ * The ticket's tracker (Jira, or the Status field of a GitHub Project) follows the pipeline: specs published / implementing → In Progress · implemented or PR open → Review · merged → Done.
  * Each change remembers the last target it pushed (SpecChange.jiraSynced), so a ticket the user moves by hand in Jira is left
  * alone until the pipeline moves on to the next stage.
  */
@@ -58,9 +58,11 @@ export function manualJiraTarget(stage: Stage): JiraTarget | null {
 
 /** Position of a Jira status in the pipeline: todo < in progress < review < done. */
 export function statusRank(name: string, category: string, cfg: Pick<JiraSyncConfig, "review" | "done">): number {
-  const n = name.toLowerCase();
-  if (category === "done" || cfg.done.some((d) => d.toLowerCase() === n)) return RANK.done;
-  if (cfg.review.some((r) => r.toLowerCase() === n)) return RANK.review;
+  // "In review" = "In Review", "Todo" = "To Do" (GitHub Projects name their options freely).
+  const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const n = norm(name);
+  if (category === "done" || cfg.done.some((d) => norm(d) === n)) return RANK.done;
+  if (cfg.review.some((r) => norm(r) === n)) return RANK.review;
   if (category === "indeterminate") return RANK.inprogress;
   return RANK.todo;
 }
@@ -73,8 +75,22 @@ export function jiraSyncError(issueKey: string): string | null {
 /** Issue keys can repeat across workspaces (different Jira instances). */
 const errorKey = (issueKey: string) => `${currentWorkspace()}:${issueKey}`;
 
-async function run(change: { id: string; issueKey: string; jiraSynced: string | null }, target: JiraTarget, cfg: JiraSyncConfig) {
-  const jira = await JiraClient.fromSettings();
+export interface SyncChange {
+  id: string;
+  projectId: string;
+  issueKey: string;
+  jiraSynced: string | null;
+}
+
+function noTransition(tracker: TicketTracker, from: string, target: JiraTarget, cfg: JiraSyncConfig): string {
+  const names = namesFor(cfg, target).join(" / ");
+  return tracker.kind === "github"
+    ? `The Status field of the GitHub Project has no option for ${TARGET_LABEL[target]} (${names}) – add one or adjust the status names in Settings.`
+    : `No transition from “${from}” to ${TARGET_LABEL[target]} (${names}) – check the status names in Settings.`;
+}
+
+async function run(change: SyncChange, target: JiraTarget, cfg: JiraSyncConfig) {
+  const jira = await trackerForProject(change.projectId);
   const current = await jira.getIssueStatus(change.issueKey);
   const have = statusRank(current.name, current.category, cfg);
   const want = TARGET_RANK[target];
@@ -82,9 +98,7 @@ async function run(change: { id: string; issueKey: string; jiraSynced: string | 
   const alreadyThere = have === want || (!change.jiraSynced && have > want);
   if (!alreadyThere) {
     const moved = await jira.transitionTo(change.issueKey, namesFor(cfg, target));
-    if (!moved) {
-      throw new Error(`No transition from “${current.name}” to ${TARGET_LABEL[target]} (${namesFor(cfg, target).join(" / ")}) – check the status names in Settings.`);
-    }
+    if (!moved) throw new Error(noTransition(jira, current.name, target, cfg));
   }
   await db.specChange.update({ where: { id: change.id }, data: { jiraSynced: target } });
   state.errors.delete(errorKey(change.issueKey));
@@ -94,7 +108,7 @@ async function run(change: { id: string; issueKey: string; jiraSynced: string | 
  * Moves the Jira ticket of a change to `target` (once per target). Never throws – problems are remembered
  * (see jiraSyncError) and retried after a few minutes or when the pipeline reaches the next stage.
  */
-export async function syncJiraStatus(change: { id: string; issueKey: string; jiraSynced: string | null }, target: JiraTarget): Promise<void> {
+export async function syncJiraStatus(change: SyncChange, target: JiraTarget): Promise<void> {
   if (change.jiraSynced === target || state.inflight.has(change.id)) return;
   const failed = state.errors.get(errorKey(change.issueKey));
   if (failed && Date.now() - failed.at < RETRY_AFTER_MS) return;
@@ -104,9 +118,9 @@ export async function syncJiraStatus(change: { id: string; issueKey: string; jir
     if (!cfg.enabled) return;
     await run(change, target, cfg);
   } catch (err) {
-    if (err instanceof ConfigError) return; // Jira not connected – nothing to sync
+    if (err instanceof ConfigError) return; // tracker not connected – nothing to sync
     state.errors.set(errorKey(change.issueKey), { message: errorMessage(err), at: Date.now() });
-    console.warn(`[spechub] Jira status sync ${change.issueKey} → ${target} failed: ${errorMessage(err)}`);
+    console.warn(`[spechub] Ticket status sync ${change.issueKey} → ${target} failed: ${errorMessage(err)}`);
   } finally {
     state.inflight.delete(change.id);
   }
@@ -116,18 +130,18 @@ export async function syncJiraStatus(change: { id: string; issueKey: string; jir
  * Moves a ticket to `target` right now, in either direction (a manual move on the board). Returns the problem instead of throwing;
  * { skipped } when the sync is switched off or Jira is not connected.
  */
-export async function forceJiraStatus(issueKey: string, target: JiraTarget): Promise<{ ok: true; skipped?: string } | { ok: false; error: string }> {
+export async function forceJiraStatus(projectId: string, issueKey: string, target: JiraTarget): Promise<{ ok: true; skipped?: string } | { ok: false; error: string }> {
   try {
     const cfg = await getJiraSyncConfig();
-    if (!cfg.enabled) return { ok: true, skipped: "Jira status sync is switched off" };
-    const jira = await JiraClient.fromSettings();
+    if (!cfg.enabled) return { ok: true, skipped: "ticket status sync is switched off" };
+    const jira = await trackerForProject(projectId);
     const current = await jira.getIssueStatus(issueKey);
     if (statusRank(current.name, current.category, cfg) === TARGET_RANK[target]) return { ok: true };
     const moved = await jira.transitionTo(issueKey, namesFor(cfg, target));
-    if (!moved) return { ok: false, error: `No transition from “${current.name}” to ${TARGET_LABEL[target]} (${namesFor(cfg, target).join(" / ")}) – check the status names in Settings.` };
+    if (!moved) return { ok: false, error: noTransition(jira, current.name, target, cfg) };
     return { ok: true };
   } catch (err) {
-    if (err instanceof ConfigError) return { ok: true, skipped: "Jira is not connected" };
+    if (err instanceof ConfigError) return { ok: true, skipped: "the ticket tracker is not connected" };
     return { ok: false, error: errorMessage(err) };
   }
 }
@@ -135,7 +149,7 @@ export async function forceJiraStatus(issueKey: string, target: JiraTarget): Pro
 /** Event hook: sync right after something happened (publish) without waiting for the overview. */
 export function syncJiraStatusLater(specChangeId: string, target: JiraTarget): void {
   void db.specChange
-    .findUnique({ where: { id: specChangeId }, select: { id: true, issueKey: true, jiraSynced: true } })
+    .findUnique({ where: { id: specChangeId }, select: { id: true, projectId: true, issueKey: true, jiraSynced: true } })
     .then((c) => {
       if (!c) return;
       // A new stage supersedes an earlier failure.

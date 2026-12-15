@@ -299,7 +299,7 @@ function SettingsFormFor() {
       </Alert>
 
       {/* Jira */}
-      <Section icon={SquareKanban} title="Jira" description="Connection used to load boards, sprints and tickets (read-only). Boards are selected per project.">
+      <Section icon={SquareKanban} title="Jira" description="Connection used to load boards, sprints and tickets. Boards are selected per project – a project can use a GitHub Project instead.">
         <div className="grid gap-4 md:grid-cols-2">
           <Field label="Jira base URL" hint="e.g. https://your-company.atlassian.net or https://jira.example.com">
             <Input value={form.jiraBaseUrl} onChange={(e) => set("jiraBaseUrl", e.target.value)} placeholder="https://your-company.atlassian.net" />
@@ -344,10 +344,31 @@ function SettingsFormFor() {
           </Field>
         </div>
 
-        <div className="space-y-3 border-t pt-4">
+      </Section>
+
+      {/* GitHub */}
+      <Section icon={GitBranch} title="GitHub" description="Token used to read the project repositories, to create feature branches with the OpenSpec files and – for projects with a GitHub Project as ticket source – to read its issues and move their status. Repositories and the GitHub Project are configured per project.">
+        <div className="grid gap-4 md:grid-cols-2">
+          <Field label="GitHub token" hint={s.hasGithubToken ? "A token is stored – leave blank to keep it." : "Fine-grained PAT (resource owner = the organisation that owns the repositories) with Contents: read & write, or a classic PAT with repo scope. GitHub Projects as ticket source: classic PAT with the project scope (read:project for read-only), or the Projects permission of a fine-grained token / organisation."}>
+            <Input type="password" value={form.githubToken} onChange={(e) => set("githubToken", e.target.value)} placeholder={s.hasGithubToken ? "•••••••• (stored)" : "github_pat_…"} autoComplete="new-password" />
+          </Field>
+          <Field label="API URL (optional)" hint="Only for GitHub Enterprise Server, e.g. https://github.example.com/api/v3">
+            <Input value={form.githubApiUrl} onChange={(e) => set("githubApiUrl", e.target.value)} placeholder="https://api.github.com" />
+          </Field>
+        </div>
+        <TestRow label="Test connection" state={ghTest} onTest={testGithub} />
+      </Section>
+
+      {/* Ticket status sync (Jira boards and GitHub Projects) */}
+      <Section
+        icon={SquareKanban}
+        title="Ticket status"
+        description="How SpecHub moves tickets in their source – Jira (transitions) or a GitHub Project (its Status field) – while they go through the pipeline."
+      >
+        <div className="space-y-3">
           <SwitchRow
-            label="Move tickets in Jira along with the pipeline"
-            hint="Specs published or implementing → In Progress · implemented / pull request open → Review · merged → Done. Each ticket is moved once per stage; a ticket you move by hand stays where it is until the pipeline reaches the next stage. Needs permission to transition issues."
+            label="Move tickets along with the pipeline"
+            hint="Specs published or implementing → In Progress · implemented / pull request open → Review · merged → Done. Each ticket is moved once per stage; a ticket you move by hand stays where it is until the pipeline reaches the next stage. Jira: needs permission to transition issues. GitHub Projects: sets the project's Status field (needs the project scope); “In progress” matches “In Progress”, “Todo” matches “To Do”."
             checked={form.jiraSyncStatus}
             onChange={(v) => set("jiraSyncStatus", v)}
           />
@@ -368,19 +389,6 @@ function SettingsFormFor() {
             </div>
           )}
         </div>
-      </Section>
-
-      {/* GitHub */}
-      <Section icon={GitBranch} title="GitHub" description="Token used to read the project repositories and to create feature branches with the OpenSpec files. Repositories are configured per project.">
-        <div className="grid gap-4 md:grid-cols-2">
-          <Field label="GitHub token" hint={s.hasGithubToken ? "A token is stored – leave blank to keep it." : "Fine-grained PAT (resource owner = the organisation that owns the repositories) with Contents: read & write, or a classic PAT with repo scope."}>
-            <Input type="password" value={form.githubToken} onChange={(e) => set("githubToken", e.target.value)} placeholder={s.hasGithubToken ? "•••••••• (stored)" : "github_pat_…"} autoComplete="new-password" />
-          </Field>
-          <Field label="API URL (optional)" hint="Only for GitHub Enterprise Server, e.g. https://github.example.com/api/v3">
-            <Input value={form.githubApiUrl} onChange={(e) => set("githubApiUrl", e.target.value)} placeholder="https://api.github.com" />
-          </Field>
-        </div>
-        <TestRow label="Test connection" state={ghTest} onTest={testGithub} />
       </Section>
 
       {/* GitLab */}

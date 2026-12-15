@@ -3,7 +3,7 @@
  * Offline mock services for local demos and end-to-end tests of SpecHub.
  *
  *   Jira  (REST v2 + Agile)          http://localhost:4010
- *   GitHub (REST subset for Octokit) http://localhost:4011
+ *   GitHub (REST subset for Octokit) http://localhost:4011 (+ GraphQL subset: GitHub Project "Shop Roadmap" with issues of acme/shop and acme/shop-web)
  *   LLM   (OpenAI-compatible, scripted spec agent) http://localhost:4012/v1
  *   GitLab (REST v4 subset)          http://localhost:4013 (project acme/platform/shop-api)
  *   Claude (Anthropic Messages API, scripted coding agent for the implementation stage) http://localhost:4014
@@ -263,6 +263,146 @@ const repoJson = (name) => ({
   permissions: { push: true, pull: true, admin: false },
 });
 
+
+/* ------------------------------------------------------------------ */
+/* GitHub Projects (v2) – GraphQL subset for the GitHub ticket source  */
+/* ------------------------------------------------------------------ */
+
+const isoDay = (offset) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+const ghProject = {
+  id: "PVT_mock1",
+  title: "Shop Roadmap",
+  number: 1,
+  url: `http://localhost:${GH_PORT}/users/mock-user/projects/1`,
+  closed: false,
+  shortDescription: "Issues of acme/shop and acme/shop-web",
+  owner: { login: "mock-user" },
+  status: { id: "PVTSSF_status", name: "Status", options: ["Todo", "In progress", "In review", "Done"].map((name, i) => ({ id: `opt_${i}`, name })) },
+  iteration: {
+    id: "PVTIF_iter",
+    name: "Iteration",
+    iterations: [
+      { id: "it_7", title: "Iteration 7", startDate: isoDay(-3), duration: 14 },
+      { id: "it_8", title: "Iteration 8", startDate: isoDay(11), duration: 14 },
+    ],
+    completedIterations: [{ id: "it_6", title: "Iteration 6", startDate: isoDay(-17), duration: 14 }],
+  },
+  priority: { id: "PVTSSF_prio", name: "Priority", options: ["P0", "P1", "P2"].map((name, i) => ({ id: `prio_${i}`, name })) },
+};
+const ghIssues = [
+  {
+    repo: "shop", number: 12, title: "Rate limiting for the public API", state: "OPEN", assignees: ["mock-user"], labels: ["enhancement", "api"],
+    body: "Integrations hammer `/api/orders`. Limit requests per API key.\n\n## Acceptance criteria\n- [ ] 100 requests per minute per API key\n- [ ] Excess requests get HTTP 429 with `Retry-After`\n- [ ] Limits are configurable per environment\n\n## Notes\nSee the API key feature (DEV-142).",
+    comments: [{ author: "teammate", body: "Should admins be exempt? I'd say no." }], milestone: "v1.4",
+  },
+  { repo: "shop", number: 13, title: "Order history for customers", state: "OPEN", assignees: ["mock-user"], labels: ["feature"], body: "Customers want to see their past orders.\n\n### Akzeptanzkriterien\n- Liste der letzten 20 Bestellungen\n- Detailansicht je Bestellung", comments: [] },
+  { repo: "shop", number: 14, title: "Fix typo in footer", state: "CLOSED", assignees: [], labels: ["bug"], body: "“Contcat” → “Contact”.", comments: [] },
+  { repo: "shop-web", number: 3, title: "Checkout page redesign", state: "OPEN", assignees: ["mock-user"], labels: ["design"], body: "New checkout according to the Figma draft.", comments: [], parent: { repo: "shop", number: 12 } },
+];
+const ghItems = [
+  { id: "PVTI_1", databaseId: 1001, issue: ghIssues[0], status: "Todo", iteration: "it_7", priority: "P1" },
+  { id: "PVTI_2", databaseId: 1002, issue: ghIssues[1], status: "Todo", iteration: "it_7", priority: "P2" },
+  { id: "PVTI_3", databaseId: 1003, issue: ghIssues[2], status: "Done", iteration: "it_6" },
+  { id: "PVTI_4", databaseId: 1004, issue: ghIssues[3], status: "In progress", iteration: "it_8" },
+  { id: "PVTI_5", databaseId: 1005, draft: { id: "DI_5", title: "Explore a dark mode", body: "Just an idea for now.", assignees: [] }, status: null, iteration: null },
+];
+const ghUpdated = new Date(Date.now() - 3_600_000).toISOString();
+const ghIssueNode = (i) => ({
+  id: `I_${i.repo}_${i.number}`, number: i.number, title: i.title, state: i.state, url: `http://localhost:${GH_PORT}/${OWNER}/${i.repo}/issues/${i.number}`,
+  updatedAt: ghUpdated, createdAt: ghUpdated, repository: { nameWithOwner: `${OWNER}/${i.repo}` },
+  assignees: { nodes: i.assignees.map((login) => ({ login, name: login === "mock-user" ? "Mock User" : login })) },
+});
+const ghFieldValues = (item) => ({
+  nodes: [
+    item.status && { name: item.status, optionId: ghProject.status.options.find((o) => o.name === item.status)?.id, field: { id: ghProject.status.id, name: "Status" } },
+    item.priority && { name: item.priority, optionId: "x", field: { id: ghProject.priority.id, name: "Priority" } },
+    item.iteration && (() => {
+      const it = [...ghProject.iteration.iterations, ...ghProject.iteration.completedIterations].find((x) => x.id === item.iteration);
+      return { iterationId: it.id, title: it.title, startDate: it.startDate, duration: it.duration, field: { id: ghProject.iteration.id, name: "Iteration" } };
+    })(),
+  ].filter(Boolean),
+});
+const ghProjectNode = () => ({ id: ghProject.id, title: ghProject.title, number: ghProject.number, url: ghProject.url, closed: false, shortDescription: ghProject.shortDescription });
+
+function ghGraphql(body) {
+  const q = String(body.query ?? "");
+  const v = body.variables ?? {};
+  // Like a classic token without read:org: the user's projects are listed, the organizations are refused.
+  if (/organizations\(first/.test(q)) return { __errors: [{ type: "INSUFFICIENT_SCOPES", message: "Your token has not been granted the required scopes to execute this query. The 'login' field requires one of the following scopes: ['read:org'], but your token has only been granted the: ['project', 'repo'] scopes." }] };
+  if (/projectsV2\(first/.test(q)) return { viewer: { login: "mock-user", projectsV2: { nodes: [ghProjectNode()] } } };
+  if (/projectV2\(number/.test(q)) return v.number === 1 ? { user: { projectV2: ghProjectNode() }, organization: null } : { user: { projectV2: null } };
+  if (/updateProjectV2ItemFieldValue/.test(q)) {
+    const item = ghItems.find((i) => i.id === v.item);
+    const opt = ghProject.status.options.find((o) => o.id === v.option);
+    if (!item || !opt) return null;
+    item.status = opt.name;
+    console.log(`[github] project item ${item.issue ? `${item.issue.repo}#${item.issue.number}` : item.draft.title} → ${opt.name}`);
+    return { updateProjectV2ItemFieldValue: { projectV2Item: { id: item.id } } };
+  }
+  if (/reopenIssue/.test(q)) {
+    const i = ghIssues.find((x) => `I_${x.repo}_${x.number}` === v.id);
+    if (i) i.state = "OPEN";
+    return { reopenIssue: { issue: { id: v.id } } };
+  }
+  if (/fields\(first: 50\)/.test(q)) {
+    if (v.id !== ghProject.id) return { viewer: { login: "mock-user" }, node: null };
+    const p = ghProject;
+    return {
+      viewer: { login: "mock-user" },
+      node: { ...ghProjectNode(), fields: { nodes: [{ id: "PVTF_title", name: "Title" }, p.status, p.priority, { id: p.iteration.id, name: p.iteration.name, configuration: { iterations: p.iteration.iterations, completedIterations: p.iteration.completedIterations } }] } },
+    };
+  }
+  if (/items\(first: 100/.test(q)) {
+    return {
+      node: {
+        items: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: ghItems.map((it) => ({
+            id: it.id, databaseId: it.databaseId, isArchived: false, type: it.draft ? "DRAFT_ISSUE" : "ISSUE",
+            content: it.draft ? { id: it.draft.id, title: it.draft.title, updatedAt: ghUpdated, assignees: { nodes: [] } } : ghIssueNode(it.issue),
+            fieldValues: ghFieldValues(it),
+          })),
+        },
+      },
+    };
+  }
+  if (/\.\.\. on ProjectV2Item \{ content/.test(q)) {
+    const item = ghItems.find((i) => i.id === v.id);
+    return { node: item ? { content: item.issue ? { state: item.issue.state } : {}, fieldValues: ghFieldValues(item) } : null };
+  }
+  if (/\.\.\. on DraftIssue \{ title body/.test(q)) {
+    const item = ghItems.find((i) => i.draft?.id === v.id);
+    return { node: item ? { title: item.draft.title, body: item.draft.body, createdAt: ghUpdated, updatedAt: ghUpdated, creator: { login: "mock-user", name: "Mock User" } } : null };
+  }
+  if (/issue\(number: \$number\)/.test(q)) {
+    const i = ghIssues.find((x) => v.owner === OWNER && x.repo === v.name && x.number === v.number);
+    if (!i) return { repository: { issue: null } };
+    const item = ghItems.find((x) => x.issue === i);
+    const ref = (r) => { const x = ghIssues.find((y) => y.repo === r.repo && y.number === r.number); return { number: x.number, title: x.title, state: x.state, repository: { nameWithOwner: `${OWNER}/${x.repo}` } }; };
+    const extra = /subIssues/.test(q)
+      ? {
+          parent: i.parent ? ref(i.parent) : null,
+          subIssues: { nodes: ghIssues.filter((x) => x.parent?.repo === i.repo && x.parent?.number === i.number).map((x) => ref(x)) },
+          issueType: null,
+          closedByPullRequestsReferences: { nodes: [] },
+        }
+      : {};
+    return {
+      repository: {
+        issue: {
+          ...ghIssueNode(i), body: i.body, author: { login: "teammate", name: "Team Mate" },
+          labels: { nodes: i.labels.map((name) => ({ name })) }, milestone: i.milestone ? { title: i.milestone } : null,
+          comments: { nodes: i.comments.map((c) => ({ author: { login: c.author }, createdAt: ghUpdated, body: c.body })) },
+          projectItems: { nodes: item ? [{ id: item.id, project: { id: ghProject.id }, fieldValues: ghFieldValues(item) }] : [] },
+          ...extra,
+        },
+      },
+    };
+  }
+  if (/viewer \{ login \}/.test(q)) return { viewer: { login: "mock-user" } };
+  return undefined;
+}
+
 const github = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${GH_PORT}`);
   const p = decodeURIComponent(url.pathname);
@@ -271,6 +411,12 @@ const github = http.createServer(async (req, res) => {
   if (p === "/user") return send(res, 200, { login: "mock-user" });
   if (p === "/user/repos") return send(res, 200, Object.keys(REPOS).map(repoJson));
   if (p === "/search/issues") return ghSearch(url, res);
+  if (p === "/graphql" && method === "POST") {
+    const data = ghGraphql(await readBody(req));
+    if (data === null) return send(res, 200, { data: null, errors: [{ type: "NOT_FOUND", message: "Could not resolve to a node" }] });
+    if (data?.__errors) return send(res, 200, { data: null, errors: data.__errors });
+    if (data !== undefined) return send(res, 200, { data });
+  }
   const rm = p.match(/^\/repos\/([^/]+)\/([^/]+)(.*)$/);
   if (!rm || rm[1] !== OWNER || !repoRefs.has(rm[2])) return send(res, 404, { message: "Not Found" });
   const repoName = rm[2];

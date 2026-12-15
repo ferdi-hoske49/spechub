@@ -3,7 +3,7 @@
 import { useState } from "react";
 import useSWR from "swr";
 import { toast } from "sonner";
-import { CheckCircle2, Copy, FolderGit2, GitBranch, Loader2 } from "lucide-react";
+import { CheckCircle2, FolderGit2, GitBranch, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { BranchSync } from "@/components/local/branch-sync";
 import { api, fetcher } from "@/lib/client/api";
@@ -14,16 +14,17 @@ interface Props {
   provider: ScmKind;
   repository: string;
   number: number;
-  /** My own request: also show why there is no local clone (for others' requests that is just noise). */
-  mine: boolean;
+  /** The fix prompt holds something (findings or open comments). Without it the panel only shows while local commits wait to be pushed. */
+  hasFixes: boolean;
   onPushed: () => void;
 }
 
 /**
- * The PR/MR's source branch in the local clone (or a worktree of it), where Claude Code works on the feedback:
- * new commits can be pushed from here, and the branch is checked for merge conflicts with the target branch.
+ * "Fix locally": the source branch of my own PR/MR in the local clone (or a worktree of it), where Claude Code works
+ * through the fix prompt. New commits are pushed from here, and the branch is checked for merge conflicts with the target branch.
+ * Not related to the review agent, which runs in a read-only workspace of its own.
  */
-export function LocalBranchPanel({ provider, repository, number, mine, onPushed }: Props) {
+export function LocalBranchPanel({ provider, repository, number, hasFixes, onPushed }: Props) {
   const q = `provider=${provider}&repo=${encodeURIComponent(repository)}&number=${number}`;
   const { data, mutate } = useSWR<MergeRequestLocalView>(`/api/reviews/merge-requests/local?${q}`, fetcher, {
     refreshInterval: 10_000, // follows Claude Code while it commits fixes
@@ -36,10 +37,10 @@ export function LocalBranchPanel({ provider, repository, number, mine, onPushed 
   if (!data) return null;
   const local = data.local;
   if (!local) {
-    if (!mine || !data.localProblem) return null;
-    return <p className="rounded-xl border bg-card px-3 py-2 text-xs text-muted-foreground">Local branch: {data.localProblem}</p>;
+    if (!hasFixes || !data.localProblem) return null;
+    return <p className="rounded-xl border bg-card px-3 py-2 text-xs text-muted-foreground">Fix locally: {data.localProblem}</p>;
   }
-  if (!local.checkedOut && !local.branchLocal && !mine) return null;
+  if (!hasFixes && local.ahead === 0) return null;
 
   const checkout = async () => {
     setSwitching(true);
@@ -54,20 +55,11 @@ export function LocalBranchPanel({ provider, repository, number, mine, onPushed 
     }
   };
 
-  const copyCd = async () => {
-    try {
-      await navigator.clipboard.writeText(`cd "${local.dir}" && claude`);
-      toast.success("Command copied");
-    } catch {
-      toast.error("Could not access the clipboard");
-    }
-  };
-
   return (
     <section className="space-y-3 rounded-xl border bg-card p-3">
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <FolderGit2 className="size-4 text-muted-foreground" />
-        <span className="font-medium">Local branch</span>
+        <span className="font-medium">Fix locally</span>
         <code className="min-w-0 truncate rounded bg-muted px-1.5 py-0.5 text-xs" title={local.worktree ? `Worktree of ${local.cloneDir}` : local.dir}>
           {local.dir}
         </code>
@@ -81,16 +73,17 @@ export function LocalBranchPanel({ provider, repository, number, mine, onPushed 
           </span>
         )}
         <span className="flex-1" />
-        {local.checkedOut ? (
-          <Button size="sm" variant="ghost" onClick={() => void copyCd()} title="Copy a command that starts Claude Code in this working tree">
-            <Copy /> cd + claude
-          </Button>
-        ) : (
+        {!local.checkedOut && (
           <Button size="sm" onClick={checkout} disabled={switching} title={local.dirty ? "The clone has uncommitted changes to tracked files – commit or stash them first" : "Fetch the branch and switch to it"}>
             {switching ? <Loader2 className="animate-spin" /> : <GitBranch />} Check out {data.branch}
           </Button>
         )}
       </div>
+      <p className="text-xs text-muted-foreground">
+        {local.checkedOut
+          ? "Paste the fix prompt into Claude Code in this working tree, then push its commits from here."
+          : `Check out ${data.branch} first, then paste the fix prompt into Claude Code there.`}
+      </p>
       {(local.branchLocal || local.branchFetched) && (
         <BranchSync
           local={local}
@@ -99,6 +92,7 @@ export function LocalBranchPanel({ provider, repository, number, mine, onPushed 
           repoName={repository}
           pushUrl="/api/reviews/merge-requests/local/push"
           conflictsUrl="/api/reviews/merge-requests/local/conflicts"
+          mergeUrl="/api/reviews/merge-requests/local/merge-base"
           body={body}
           onPushed={() => {
             void mutate();

@@ -135,6 +135,15 @@ export class GitLabProvider implements ScmProvider {
     return out.slice(0, max);
   }
 
+  async commitIdentity() {
+    const me = await this.json("GET", "/user", { what: "reading the token owner" }).catch((err: AppError) => {
+      if (err.status === 403) throw new AppError("The GitLab token may not read its user (/user) – set user.name and user.email in the clone's git config instead.", 403);
+      throw err;
+    });
+    const email = me?.commit_email || me?.public_email || me?.email || `${me?.username}@noreply.${new URL(this.api).hostname}`;
+    return { name: (me?.name as string) || (me?.username as string), email: email as string };
+  }
+
   /**
    * Username of the token owner. Fine-grained tokens without the user permission "User: Read" get a 403 on /user –
    * the token is valid nevertheless (401 would mean invalid), so fall back to the token's own metadata.

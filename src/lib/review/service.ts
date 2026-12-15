@@ -6,6 +6,9 @@ import { isScmKind, SCM_KINDS, scmFor, type ScmKind } from "@/lib/scm";
 import type { MergeRequestDetail, MergeRequestSummary } from "@/lib/scm/types";
 import { getClaudeAgentConfig, getJiraConfig, getReviewConfig } from "@/lib/settings";
 import { issueKeysIn } from "@/lib/jira/keys";
+import { listProjects } from "@/lib/projects";
+import { trackerFor } from "@/lib/tickets/tracker";
+import { TRACKER_LABEL } from "@/lib/tickets/types";
 import { runRegistry } from "@/lib/agent/events";
 import type { CodeReview, ReviewComment } from "@/generated/prisma/client";
 import { locateLine, parsePatch } from "./diff";
@@ -14,7 +17,7 @@ import { authorStatusOf, isSonarNote, meOf } from "./author";
 import { parsePrior } from "./followup";
 import { parseFiles, publishReview, recordHandback } from "./publish";
 import { executeReview, reviewRunKey } from "./runtime";
-import { checkConflicts, checkoutFeatureBranch, findLocalRepo, pushFeatureBranch, readCheckout } from "@/lib/local/repos";
+import { checkConflicts, checkoutFeatureBranch, findLocalRepo, mergeBaseIntoBranch, pushFeatureBranch, readCheckout } from "@/lib/local/repos";
 import type { MergeRequestLocalView } from "@/lib/local/types";
 import { listSkills, resolveSkill } from "./skills";
 import {
@@ -275,13 +278,29 @@ export async function listMyMergeRequests(opts: { refresh?: boolean } = {}): Pro
   };
 }
 
-/** The Jira ticket a request belongs to: the first key in its branch name, else in its title (null without Jira). */
-async function ticketOf(mr: MergeRequestDetail): Promise<{ key: string; url: string } | null> {
+/**
+ * The ticket a request belongs to: the first key in its branch name, else in its title. Linked through the ticket source of the
+ * project that owns the repository (Jira board or GitHub Project), else Jira (null when nothing is connected).
+ */
+async function ticketOf(mr: MergeRequestDetail): Promise<{ key: string; url: string; source: string } | null> {
   const key = issueKeysIn(mr.sourceBranch)[0] ?? issueKeysIn(mr.title)[0];
   if (!key) return null;
+  const projects = (await listProjects(currentWorkspace()).catch(() => [])).filter((p) =>
+    p.repositories.some((r) => r.provider === mr.provider && r.fullName.toLowerCase() === mr.repository.toLowerCase()),
+  );
+  for (const p of projects) {
+    try {
+      const tracker = await trackerFor(p);
+      let url = tracker.browseUrl(key);
+      if (!url && tracker.kind === "github") url = (await tracker.getIssue(key).catch(() => null))?.url ?? null;
+      if (url) return { key, url, source: TRACKER_LABEL[tracker.kind] };
+    } catch {
+      /* tracker not connected – try the next project */
+    }
+  }
   try {
     const { baseUrl } = await getJiraConfig();
-    return { key, url: `${baseUrl}/browse/${encodeURIComponent(key)}` };
+    return { key, url: `${baseUrl}/browse/${encodeURIComponent(key)}`, source: TRACKER_LABEL.jira };
   } catch {
     return null; // Jira not connected
   }
@@ -698,6 +717,11 @@ export async function pushMergeRequestBranch(input: { provider?: unknown; reposi
     invalidateMergeRequestCache();
   }
   return res;
+}
+
+/** Merges the current target branch into the local source branch (not pushed). */
+export async function mergeBaseIntoMergeRequestBranch(input: { provider?: unknown; repository?: unknown; number?: unknown }) {
+  return mergeBaseIntoBranch(await mrClone(input));
 }
 
 export async function checkMergeRequestConflicts(input: { provider?: unknown; repository?: unknown; number?: unknown }) {

@@ -9,7 +9,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Circle,
-  Copy,
+  ClipboardCopy,
   ExternalLink,
   FileDiff,
   FolderGit2,
@@ -30,7 +30,7 @@ import { BranchSync } from "@/components/local/branch-sync";
 import type { ImplementLocalView, RepoLocalView, TaskItem, TasksView } from "@/lib/local/types";
 
 /**
- * What Claude Code is asked to do (single line, no characters the shell would interpret inside double quotes):
+ * What Claude Code is asked to do – copied as a prompt to paste into Claude Code in the working tree, like the fix prompt of reviews:
  * OpenSpec's own apply command when the repository has OpenSpec's Claude integration, otherwise a written-out prompt.
  * Fetching and switching the branch is not part of it – the "Check out branch" button does that.
  */
@@ -53,14 +53,10 @@ function claudePrompt(changeId: string, repo: RepoLocalView, allRepos: RepoLocal
     .join(" ");
 }
 
-function claudeCommand(changeId: string, repo: RepoLocalView, all: RepoLocalView[], dir: string) {
-  return `cd "${dir}" && claude "${claudePrompt(changeId, repo, all)}"`;
-}
-
-async function copy(text: string, what: string) {
+async function copyPrompt(text: string, dir: string) {
   try {
     await navigator.clipboard.writeText(text);
-    toast.success(`${what} copied`);
+    toast.success(`Prompt copied – paste it into Claude Code in ${dir}`);
   } catch {
     toast.error("Could not access the clipboard");
   }
@@ -100,7 +96,7 @@ export function ImplementPanel({ specUrl, onCreateMr, creatingMr, busy }: { spec
           <div>
             <div className="font-medium">Implement with Claude Code</div>
             <div className="text-xs text-muted-foreground">
-              Check the feature branch out, run the command in your terminal and let Claude Code work through the tasks. This page follows along.
+              Check the feature branch out, paste the prompt into Claude Code in the working tree and let it work through the tasks. This page follows along.
             </div>
           </div>
           {total > 0 && (
@@ -226,12 +222,12 @@ function RepoSection({ repo, all, changeId, specUrl, onChanged }: { repo: RepoLo
                   <span
                     title={
                       local.checkedOut
-                        ? `Copy a command that starts Claude Code in this working tree${repo.applyCommand ? ` with OpenSpec's ${repo.applyCommand}` : " (OpenSpec's Claude commands are not installed in this repository – `openspec init --tools claude` adds /opsx:apply)"}:\n\n${claudeCommand(changeId, repo, all, local.dir)}`
+                        ? `Copy the prompt for Claude Code in ${local.dir}${repo.applyCommand ? ` (uses OpenSpec's ${repo.applyCommand})` : " (OpenSpec's Claude commands are not installed in this repository – `openspec init --tools claude` adds /opsx:apply)"}:\n\n${claudePrompt(changeId, repo, all)}`
                         : `Check out ${repo.branch} first – ${local.currentBranch ? `${local.currentBranch} is checked out` : "the clone is on a detached HEAD"}, so Claude Code would work on the wrong branch.`
                     }
                   >
-                    <Button size="sm" variant="ghost" disabled={!local.checkedOut} onClick={() => void copy(claudeCommand(changeId, repo, all, local.dir), "Command")}>
-                      <Copy /> Copy command
+                    <Button size="sm" variant="ghost" disabled={!local.checkedOut} onClick={() => void copyPrompt(claudePrompt(changeId, repo, all), local.dir)}>
+                      <ClipboardCopy /> Copy prompt
                     </Button>
                   </span>
                 </>
@@ -257,6 +253,7 @@ function RepoSection({ repo, all, changeId, specUrl, onChanged }: { repo: RepoLo
                 repoName={repo.fullName}
                 pushUrl={`${specUrl}/implement/push`}
                 conflictsUrl={`${specUrl}/implement/conflicts`}
+                mergeUrl={`${specUrl}/implement/merge-base`}
                 body={{ repoKey: repo.key }}
                 onPushed={() => void onChanged()}
               />

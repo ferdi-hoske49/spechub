@@ -49,7 +49,10 @@ export class GitHubProvider implements ScmProvider {
   readonly kind = "github" as const;
   private octokit: Octokit;
 
+  private apiUrl: string;
+
   constructor(cfg: GithubConfig) {
+    this.apiUrl = cfg.apiUrl;
     this.octokit = new Octokit({ auth: cfg.token, baseUrl: cfg.apiUrl, userAgent: "spechub-poc" });
   }
 
@@ -62,6 +65,18 @@ export class GitHubProvider implements ScmProvider {
       return (await this.octokit.rest.users.getAuthenticated()).data.login;
     } catch (err) {
       wrap(err, "authenticating");
+    }
+  }
+
+  async commitIdentity() {
+    try {
+      const me = (await this.octokit.rest.users.getAuthenticated()).data;
+      // No public e-mail: GitHub's noreply address, which still attributes the commit to the account.
+      const host = /\/\/api\.github\.com/.test(this.apiUrl) ? "github.com" : new URL(this.apiUrl).hostname;
+      const email = me.email || (host === "github.com" ? `${me.id}+${me.login}@users.noreply.github.com` : `${me.login}@users.noreply.${host}`);
+      return { name: me.name || me.login, email };
+    } catch (err) {
+      wrap(err, "reading the token owner");
     }
   }
 

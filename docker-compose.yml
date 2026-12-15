@@ -24,7 +24,11 @@ services:
       # so SpecHub can show the checked-out branch and switch to the feature branch. Default ~/dev – set SPECHUB_REPOS_DIR
       # in .env for another parent folder (it has to contain the folders of all workspaces).
       - ${SPECHUB_REPOS_DIR:-${HOME}/dev}:${SPECHUB_REPOS_DIR:-${HOME}/dev}
+      # Optional second parent folder (e.g. the side-hustle clones next to ~/dev), also at the same path. Unset, an empty
+      # placeholder volume is mounted instead.
+      - ${SPECHUB_EXTRA_REPOS_DIR:-spechub-no-extra-repos}:${SPECHUB_EXTRA_REPOS_DIR:-/mnt/no-extra-repos}
     restart: unless-stopped
 
 volumes:
   spechub-data:
+  spechub-no-extra-repos:

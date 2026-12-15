@@ -54,7 +54,7 @@ export function TicketStageMenu({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant={variant} size="sm" disabled={!data || busy} title="Move this ticket to another stage of the pipeline (Jira follows)">
+        <Button variant={variant} size="sm" disabled={!data || busy} title="Move this ticket to another stage of the pipeline (Jira / the GitHub Project status follows)">
           {busy || !data ? <Loader2 className="animate-spin" /> : CurrentIcon && <CurrentIcon className={current.accent} />}
           {label ?? (current ? `Stage: ${current.label}` : "Stage")}
           <ChevronDown className="opacity-60" />

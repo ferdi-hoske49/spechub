@@ -2,7 +2,8 @@ import "server-only";
 import fs from "node:fs/promises";
 import { db } from "@/lib/db";
 import { errorMessage } from "@/lib/errors";
-import { JiraClient, ticketToPromptText } from "@/lib/jira/client";
+import { ticketToPromptText } from "@/lib/jira/client";
+import { trackerForProject } from "@/lib/tickets/tracker";
 import { ensureRepoSnapshot, isScmKind, parseRepoKey, repoKeyOf, requireBranchHead, sameRepo, scmFor, SCM_LABEL } from "@/lib/scm";
 import { RepoWorkspace } from "@/lib/repo/workspace";
 import { getArtifactInstructions, materializeSandbox, validateInSandbox, type ValidationResult } from "@/lib/openspec/cli";
@@ -87,8 +88,8 @@ export async function executeRun(p: RunParams): Promise<void> {
   try {
     const change = await db.specChange.findUniqueOrThrow({ where: { id: p.specChangeId } });
 
-    status(`Loading Jira ticket ${change.issueKey}`);
-    const jira = await JiraClient.fromSettings();
+    const jira = await trackerForProject(change.projectId);
+    status(`Loading ${jira.label} ticket ${change.issueKey}`);
     const ticket = await jira.getIssue(change.issueKey);
 
     const provider = isScmKind(change.repoProvider) ? change.repoProvider : "github";

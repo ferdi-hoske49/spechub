@@ -19,7 +19,7 @@ export async function moveTicket(projectId: string, issueKey: string, input: { s
   const key = issueKey.toUpperCase();
 
   const target = manualJiraTarget(stage);
-  const jira = target ? await forceJiraStatus(key, target) : ({ ok: true } as const);
+  const jira = target ? await forceJiraStatus(projectId, key, target) : ({ ok: true } as const);
   if (jira.ok && target) {
     // The automatic sync of a change must not undo the manual move.
     await db.specChange.updateMany({ where: { projectId, issueKey: key }, data: { jiraSynced: target } });
