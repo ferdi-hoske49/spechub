@@ -1,245 +1,245 @@
 # SpecHub – PoC v0.1
 
-**Jira-Ticket oder GitHub-Issue → repository-aware OpenSpec Change → GitHub/GitLab Feature Branch → Implementierung mit Claude Code (im eigenen Terminal) → PR/MR → Merge.**
+**Jira ticket or GitHub issue → repository-aware OpenSpec change → GitHub/GitLab feature branch → implementation with Claude Code (in your own terminal) → PR/MR → merge.**
 
-SpecHub lädt Tickets eines Jira-Boards oder die Issues eines GitHub Projects, lässt einen [Pi](https://github.com/badlogic/pi-mono)-Agenten Ticket und Codebase analysieren und daraus einen [OpenSpec](https://github.com/Fission-AI/OpenSpec)-Change (`proposal.md`, Spec-Deltas, `design.md`, `tasks.md`) erzeugen. Die Specs werden mit der OpenSpec CLI validiert, können per natürlicher Sprache überarbeitet werden und landen per Klick als einzelner Commit in einem Feature Branch. Bei Projekten mit mehreren Repositories bekommt jedes betroffene Repository seinen eigenen Change und Branch. Die Implementierung übernimmst du mit **Claude Code in deinem Terminal**: SpecHub checkt den Feature Branch im lokalen Klon aus, gibt dir den fertigen Prompt und zeigt live Tasks (Haken), Commits und geänderte Dateien.
+SpecHub loads the tickets of a Jira board or the issues of a GitHub Project, has a [Pi](https://github.com/badlogic/pi-mono) agent analyze the ticket and the codebase, and turns them into an [OpenSpec](https://github.com/Fission-AI/OpenSpec) change (`proposal.md`, spec deltas, `design.md`, `tasks.md`). The specs are validated with the OpenSpec CLI, can be refined in natural language and are published with one click as a single commit on a feature branch. In projects with several repositories, every affected repository gets its own change and branch. You do the implementation with **Claude Code in your terminal**: SpecHub checks out the feature branch in your local clone, hands you the ready-made prompt and shows tasks (checked off), commits and changed files live.
 
 ```
-Configure → Explore → Select → Generate Specs → Refine → Create Branch(es) → Implement (Claude Code lokal) → Review → PR/MR → Merge
+Configure → Explore → Select → Generate Specs → Refine → Create Branch(es) → Implement (Claude Code locally) → Review → PR/MR → Merge
 ```
 
-Außerdem: **Reviews** – eigene offene PRs/MRs und Review-Anfragen (GitHub + GitLab) an einem Ort, ein Claude-Review-Agent pro PR/MR, gesteuert über einen **Skill**, mit Inline-Kommentaren, Executive Summary und Bewertung (1–10).
+Also: **Reviews** – your own open PRs/MRs and review requests (GitHub + GitLab) in one place, a Claude review agent per PR/MR, driven by a **skill**, with inline comments, an executive summary and a rating (1–10).
 
-## Schnellstart
+## Quick start
 
 ```bash
-npm install                 # generiert auch den Prisma Client
-cp .env.example .env        # optional: LLM-/AWS-Defaults setzen
-npm run dev                 # wendet Migrationen an und startet http://localhost:3000
+npm install                 # also generates the Prisma client
+cp .env.example .env        # optional: set LLM/AWS defaults
+npm run dev                 # applies the migrations and starts http://localhost:3000
 ```
 
-Dann unter **Settings** die Verbindungen zu Jira, GitHub und/oder GitLab sowie dem LLM konfigurieren (jeweils mit „Test connection“) und unter **Settings → Projects** ein Projekt anlegen: **eine Ticket-Quelle (Jira-Board *oder* GitHub Project) + ein oder mehrere Repositories** (GitHub oder GitLab, mischbar, je mit Base Branch). Es gibt zwei **Workspaces**: **Dev** (beruflich) und **Sihu** (privat) – umgeschaltet oben rechts im Header (Cookie `spechub-workspace`). Jeder Workspace hat **eigene Settings** (Jira, GitHub/GitLab, LLM, Claude, lokaler Ordner, Review – je eine Zeile in `Settings`, Dev = id 1, Sihu = id 2; ein neuer Workspace startet leer) und **eigene Projekte**. Die Seiten zeigen immer nur Daten des aktiven Workspaces; Requests tragen `?workspace=`, bei Projekt-URLs entscheidet der Workspace des Projekts (`src/lib/workspace-context.ts`, auch für Hintergrund-Runs).
+Then configure the connections to Jira, GitHub and/or GitLab and the LLM under **Settings** (each with "Test connection") and create a project under **Settings → Projects**: **one ticket source (Jira board *or* GitHub Project) + one or more repositories** (GitHub or GitLab, can be mixed, each with a base branch). There are two **workspaces**: **Dev** (work) and **Sihu** (private) – switched at the top right of the header (cookie `spechub-workspace`). Every workspace has **its own settings** (Jira, GitHub/GitLab, LLM, Claude, local folder, review – one row each in `Settings`, Dev = id 1, Sihu = id 2; a new workspace starts empty) and **its own projects**. Pages only ever show data of the active workspace; requests carry `?workspace=`, and for project URLs the project's workspace decides (`src/lib/workspace-context.ts`, also for background runs).
 
-**Aufbau der App** – die Seiten bilden die Stufen eines Tickets ab:
+**App structure** – the pages map the stages of a ticket:
 
-| Seite | Stufe |
+| Page | Stage |
 |---|---|
-| **Overview** (`/`) | Pipeline-Board: Ticket → Specs → Implement → Review → Pull request → Merged. Jede Karte steht in ihrer aktuellen Stufe (Agent läuft, Fehler, Feedback hervorgehoben) und führt zur passenden Seite. |
-| **Specs** (`/specs`) | Specs erzeugen, überarbeiten, validieren, auf den Feature Branch veröffentlichen |
-| **Implement** (`/implement`) | nur Tickets mit veröffentlichten Specs: lokalen Klon finden, Feature Branch auschecken, **Prompt für Claude Code** kopieren, Task-Haken, Commits, geänderte Dateien (aktualisiert sich alle 10 s); darunter Specs und Ticket |
-| **Review** (`/reviews`) | Review-Agent auf Pull/Merge Requests |
+| **Overview** (`/`) | Pipeline board: Ticket → Specs → Implement → Review → Pull request → Merged. Every card sits in its current stage (agent running, errors and feedback highlighted) and leads to the matching page. |
+| **Specs** (`/specs`) | Generate, refine and validate specs, publish them to the feature branch |
+| **Implement** (`/implement`) | Only tickets with published specs: find the local clone, check out the feature branch, copy the **prompt for Claude Code**, task checkboxes, commits, changed files (refreshes every 10 s); below that the specs and the ticket |
+| **Review** (`/reviews`) | Review agent on pull/merge requests |
 
-Stufenlogik der Übersicht: kein Change → *Ticket* · Specs nicht veröffentlicht → *Specs* · Tasks (`tasks.md`) noch nicht alle abgehakt → *Implement* · alle Tasks erledigt, aber noch kein PR/MR oder nur Draft → *Review* · PR/MR offen und nicht mehr Draft → *Pull request* (mit Status „Waiting for review“ / „N open comments“ / „Feedback addressed“; bei Feedback führt **Back to Implement** zur Implement-Seite, **Merge** öffnet den PR) · gemergt → *Merged*. Der PR-Zustand wird live von GitHub/GitLab geladen (kurz gecacht); der Draft-Status wird dort gesetzt, SpecHub kann einen PR nicht auf „ready“ stellen.
+Stage logic of the overview: no change → *Ticket* · specs not published → *Specs* · tasks (`tasks.md`) not all checked off → *Implement* · all tasks done, but no PR/MR yet or only a draft → *Review* · PR/MR open and no longer a draft → *Pull request* (with the status "Waiting for review" / "N open comments" / "Feedback addressed"; with feedback, **Back to Implement** leads to the Implement page, **Merge** opens the PR) · merged → *Merged*. The PR state is loaded live from GitHub/GitLab (cached briefly); the draft status is set there, SpecHub cannot mark a PR as "ready".
 
-**Mehrere Repositories pro Ticket:** Ein Ticket hat meist ein Repository, kann aber mehrere haben – jedes bekommt eigenen Branch und eigenen PR/MR. Das Ticket wechselt erst nach *Pull request*, wenn **jedes** Repository einen offenen, nicht-Draft PR (oder einen gemergten) hat, und landet automatisch in *Merged* (Jira → Done), sobald **alle** PRs gemergt sind. Die Karte listet jeden PR einzeln (inkl. offener Kommentare) mit eigenem Merge-Link.
+**Several repositories per ticket:** A ticket usually has one repository but can have several – each gets its own branch and PR/MR. The ticket only moves on to *Pull request* once **every** repository has an open, non-draft PR (or a merged one), and moves to *Merged* automatically (Jira → Done) as soon as **all** PRs are merged. The card lists every PR separately (including open comments) with its own merge link.
 
-**Manuell verschieben:** Jede Karte hat oben rechts ein Menü („Move to…“) – auch für Tickets ohne Repository (z. B. ADRs). Jira zieht mit (Ticket → To Do, Implement → In Progress, Review/Pull request → Review, Merged → Done; *Specs* hat keinen Jira-Status). Die manuelle Stufe gilt, bis sich die automatisch ermittelte Stufe ändert (Pipeline oder Jira-Status), „Back to automatic“ hebt sie sofort auf. Dasselbe Menü („Stage: …“) gibt es im Kopf jeder Ticket-Seite; bei Tickets ohne Specs steht dort auch „No code ticket (e.g. ADR)…“.
+**Moving manually:** Every card has a menu at the top right ("Move to…") – also for tickets without a repository (e.g. ADRs). Jira follows along (Ticket → To Do, Implement → In Progress, Review/Pull request → Review, Merged → Done; *Specs* has no Jira status). The manual stage holds until the automatically determined stage changes (pipeline or Jira status); "Back to automatic" lifts it right away. The same menu ("Stage: …") is in the header of every ticket page; for tickets without specs it also offers "No code ticket (e.g. ADR)…".
 
-**Archiv:** Tickets, die länger als 7 Tage in *Merged* stehen (letzte Änderung bzw. manuelles Verschieben nach Merged), werden ausgeblendet; unter der Spalte *Merged* blendet „Show archived (n)“ sie wieder ein.
+**Archive:** Tickets that have been in *Merged* for more than 7 days (last change or manual move to Merged) are hidden; "Show archived (n)" below the *Merged* column shows them again.
 
-**Review-Anfragen:** Pull/Merge Requests anderer, bei denen du Reviewer bist (Repos der Workspace-Projekte), erscheinen als blaue „To review“-Karten in der Spalte *Review*.
+**Review requests:** Pull/merge requests by others where you are a reviewer (repositories of the workspace's projects) appear as blue "To review" cards in the *Review* column.
 
-**Ticket-Status (Jira / GitHub Project):** Tickets **ohne** SpecHub-Change werden nach ihrem Jira-Status eingeordnet (To Do / Ready → *Ticket*, In Progress → *Implement*, Review → *Review*, Done → *Merged*, max. 10). Tickets **mit** Change folgen der Pipeline, und SpecHub schreibt zurück (Settings → *Ticket status*, abschaltbar, Statusnamen konfigurierbar; bei GitHub Projects wird das Feld „Status“ gesetzt – „In progress“ = „In Progress“, „Todo“ = „To Do“ –, ein geschlossenes Issue, das manuell zurückgeschoben wird, wieder geöffnet, und ein PR ohne weitere Repos schließt das Issue per `Closes owner/repo#n`): Specs veröffentlicht → *In Progress* · alle Tasks erledigt bzw. PR offen → *Review* · gemergt → *Done*. Pro Ticket wird jede Stufe einmal gesetzt (`SpecChange.jiraSynced`) – manuelle Änderungen in Jira bleiben bis zur nächsten Stufe stehen, ein Ticket, das schon weiter ist, wird beim ersten Sync nicht zurückgezogen. Fehler (z. B. keine passende Transition, abgelaufene Session) erscheinen an der Karte und werden nach 5 Minuten bzw. bei der nächsten Stufe erneut versucht.
+**Ticket status (Jira / GitHub Project):** Tickets **without** a SpecHub change are placed by their Jira status (To Do / Ready → *Ticket*, In Progress → *Implement*, Review → *Review*, Done → *Merged*, max. 10). Tickets **with** a change follow the pipeline, and SpecHub writes back (Settings → *Ticket status*, can be turned off, status names configurable; for GitHub Projects the "Status" field is set – "In progress" = "In Progress", "Todo" = "To Do" –, a closed issue that is moved back manually is reopened, and a PR without further repositories closes the issue via `Closes owner/repo#n`): specs published → *In Progress* · all tasks done or PR open → *Review* · merged → *Done*. Each stage is set once per ticket (`SpecChange.jiraSynced`) – manual changes in Jira stay until the next stage, and a ticket that is already further along is not pulled back by the first sync. Errors (e.g. no matching transition, expired session) show up on the card and are retried after 5 minutes or at the next stage.
 
-### Demo ohne Zugangsdaten (Mock-Services)
+### Demo without credentials (mock services)
 
 ```bash
 npm run mock    # Jira :4010, GitHub :4011, scripted LLM :4012, GitLab :4013, scripted Claude :4014
 ```
 
-Settings: Jira `http://localhost:4010` (beliebige E-Mail/Token), GitHub API URL `http://localhost:4011` (beliebiger Token), LLM-Provider `openai-compatible`, Base URL `http://localhost:4012/v1`, Model `mock-spec-agent`. GitLab URL `http://localhost:4013` (beliebiger Token). Projekt: Board `DEV Scrum Board`, Repositories GitHub `acme/shop` (Backend), optional GitHub `acme/shop-web` (Frontend) und/oder GitLab `acme/platform/shop-api` (enthält bereits einen importierbaren Change für DEV-150). DEV-142 und DEV-150 sind dem aktuellen Benutzer zugewiesen („Only mine“). Der Mock-GitHub hält Branches nur im Speicher. Jira/GitHub-Mocks lassen sich auch mit echtem LLM (z. B. Bedrock) kombinieren.
+Settings: Jira `http://localhost:4010` (any email/token), GitHub API URL `http://localhost:4011` (any token), LLM provider `openai-compatible`, base URL `http://localhost:4012/v1`, model `mock-spec-agent`. GitLab URL `http://localhost:4013` (any token). Project: board `DEV Scrum Board`, repositories GitHub `acme/shop` (backend), optionally GitHub `acme/shop-web` (frontend) and/or GitLab `acme/platform/shop-api` (already contains an importable change for DEV-150). DEV-142 and DEV-150 are assigned to the current user ("Only mine"). The mock GitHub keeps branches in memory only. The Jira/GitHub mocks can also be combined with a real LLM (e.g. Bedrock).
 
-Implementierung gegen die Mocks: Claude-Authentifizierung „Anthropic API key“ (beliebiger Key), Claude Base URL `http://localhost:4014`. Da die Mock-Repos keine echten Dependencies haben, in den Repository-Einstellungen des Projekts *Setup* = `true` und *Checks* = `test: node --test` eintragen. Der Mock steuert das echte Claude-Code-Binary: Code + Test schreiben, Tasks abhaken, committen, `run_checks`.
+Implementation against the mocks: Claude authentication "Anthropic API key" (any key), Claude base URL `http://localhost:4014`. Since the mock repositories have no real dependencies, set *Setup* = `true` and *Checks* = `test: node --test` in the project's repository settings. The mock drives the real Claude Code binary: write code + a test, check off tasks, commit, `run_checks`.
 
-Reviews gegen die Mocks: dieselben Claude-Settings; unter **Reviews** erscheinen GitLab `acme/platform/shop-api` !1 (Review-Anfrage, enthält eine SQL-Injection) und !2 (eigener MR) sowie GitHub `acme/shop` #1 (Review-Anfrage) und #2 (eigener PR). Der gescriptete Reviewer liest den Diff, versucht einmal `~/.ssh` zu lesen (wird von der Policy abgelehnt), legt Kommentare an und reicht Summary + Rating ein.
+Reviews against the mocks: the same Claude settings; under **Reviews** you get GitLab `acme/platform/shop-api` !1 (review request, contains an SQL injection) and !2 (own MR) as well as GitHub `acme/shop` #1 (review request) and #2 (own PR). The scripted reviewer reads the diff, tries once to read `~/.ssh` (rejected by the policy), adds comments and submits a summary + rating.
 
-## Konfiguration
+## Configuration
 
-| Bereich | Hinweise |
+| Area | Notes |
 | --- | --- |
-| **Jira** | Cloud: E-Mail + API-Token (Basic). Server/Data Center: Personal Access Token (Bearer). Akzeptanzkriterien werden aus einem Feld „Acceptance Criteria“/„Akzeptanzkriterien“ erkannt oder über eine Custom-Field-ID gesetzt. Nur lesend – kein Write-back. |
-| **GitHub** | Fine-grained PAT mit *Contents: Read & write* auf dem Ziel-Repo. GitHub Enterprise über „API URL“. Base Branch default `main`. Für GitHub Projects als Ticket-Quelle zusätzlich Zugriff auf Projects: Classic PAT mit Scope `project` (`read:project` reicht ohne Status-Sync) bzw. die Projects-Berechtigung. |
-| **Ticket-Quelle** | Pro Projekt (Settings → Projects → *Tickets*): **Jira board** oder **GitHub Project** (v2, User- oder Org-Projekt; „Load projects“ oder Projekt-URL einfügen). Bei GitHub sind die Issues (und Draft-Issues) des Projects die Tickets: Key `<REPO>-<Nummer>` (Repo-Name groß, andere Zeichen → `_`, z. B. `SHOP_WEB-3`), Drafts `DRAFT-<Item-Id>`. Ein Iteration-Feld gruppiert wie Sprints (aktuell → kommend → „No iteration“ → abgeschlossen), sonst „Board“ + Status „Backlog“. Akzeptanzkriterien = Abschnitt „## Acceptance criteria“/„Akzeptanzkriterien“ der Issue-Beschreibung; Iteration → Sprint, Milestone, Labels, Kommentare, Parent/Sub-Issues und schließende PRs gehen in den Agent-Kontext. „Only mine“ = dem Token-Account zugewiesen. Neue Projekte im Sihu-Workspace starten mit GitHub. |
-| **Agent-Engine** | **Pi agent** (Default) oder **Claude Agent SDK** – umschaltbar unter Settings → „Spec agent“ (oder `SPECHUB_AGENT_ENGINE`). Tools, Prompts und Validierung sind für beide Engines identisch. |
-| **LLM (Pi)** | Default **Amazon Bedrock** (`eu.anthropic.claude-sonnet-4-6`, `eu-central-1`). Alle Pi-Provider (Anthropic, OpenAI, Azure, OpenRouter, …) sowie beliebige OpenAI-kompatible Endpunkte sind wählbar. |
-| **Claude Agent SDK** | Anthropic-API-Key **oder** Claude-OAuth-Token (Team/Enterprise-Account), Modell default `claude-opus-5-5`, optional Base URL für ein LLM-Gateway. |
-| **Code Review** | Settings → „Code review“: Modell + Thinking-Level (Default `claude-opus-5-5` / `high`), Default-Skill (`code-review`), zusätzliche Skill-Verzeichnisse. Nutzt die Claude-Agent-SDK-Credentials. |
-| **Lokale Repositories** | Settings → „Local repositories“: Ordner mit deinen Klonen (pro Workspace, z. B. Dev = Arbeitsordner, Sihu = Sidehustle). SpecHub findet den Klon eines Repositories über dessen Git-Remote (SSH/HTTPS egal), liest Branch, Commits und Dateien per `git` und checkt den Feature Branch aus (Fetch mit dem konfigurierten Token, nie mit uncommitteten Änderungen). In Docker muss der Ordner gemountet sein: `SPECHUB_REPOS_DIR` (Default `~/dev`) und optional ein zweiter Ordner `SPECHUB_EXTRA_REPOS_DIR` (z. B. `~/sihu`) werden unter demselben Pfad eingehängt. |
+| **Jira** | Cloud: email + API token (Basic). Server/Data Center: personal access token (Bearer). Acceptance criteria are detected from a field "Acceptance Criteria"/"Akzeptanzkriterien" or set via a custom field ID. Only the ticket status is written back (see *Ticket status*). |
+| **GitHub** | Fine-grained PAT with *Contents: Read & write* on the target repository. GitHub Enterprise via "API URL". Base branch defaults to `main`. For GitHub Projects as ticket source, additionally access to Projects: classic PAT with scope `project` (`read:project` is enough without status sync) or the Projects permission. |
+| **Ticket source** | Per project (Settings → Projects → *Tickets*): **Jira board** or **GitHub Project** (v2, user or org project; "Load projects" or paste the project URL). With GitHub, the project's issues (and draft issues) are the tickets: key `<REPO>-<number>` (repository name upper-cased, other characters → `_`, e.g. `SHOP_WEB-3`), drafts `DRAFT-<item id>`. An iteration field groups like sprints (current → upcoming → "No iteration" → completed), otherwise "Board" + status "Backlog". Acceptance criteria = the section "## Acceptance criteria"/"Akzeptanzkriterien" of the issue description; iteration → sprint, milestone, labels, comments, parent/sub-issues and closing PRs go into the agent context. "Only mine" = assigned to the token's account. New projects in the Sihu workspace start with GitHub. |
+| **Agent engine** | **Pi agent** (default) or **Claude Agent SDK** – switchable under Settings → "Spec agent" (or `SPECHUB_AGENT_ENGINE`). Tools, prompts and validation are identical for both engines. |
+| **LLM (Pi)** | Default **Amazon Bedrock** (`eu.anthropic.claude-sonnet-4-6`, `eu-central-1`). All Pi providers (Anthropic, OpenAI, Azure, OpenRouter, …) and any OpenAI-compatible endpoint can be selected. |
+| **Claude Agent SDK** | Anthropic API key **or** Claude OAuth token (Team/Enterprise account), model defaults to `claude-opus-5-5`, optional base URL for an LLM gateway. |
+| **Code review** | Settings → "Code review": model + thinking level (default `claude-opus-5-5` / `high`), default skill (`code-review`), additional skill directories. Uses the Claude Agent SDK credentials. |
+| **Local repositories** | Settings → "Local repositories": folder with your clones (per workspace, e.g. Dev = work folder, Sihu = side project). SpecHub finds a repository's clone by its Git remote (SSH or HTTPS), reads branch, commits and files with `git` and checks out the feature branch (fetching with the configured token, never with uncommitted changes). In Docker the folder has to be mounted: `SPECHUB_REPOS_DIR` (default `~/dev`) and optionally a second folder `SPECHUB_EXTRA_REPOS_DIR` (e.g. `~/sihu`) are mounted at the same path. |
 
 ### Amazon Bedrock
 
-Authentifizierung über eine der folgenden Varianten:
+Authentication via one of the following:
 
-1. **Bedrock API Key** in den Settings (wird verschlüsselt gespeichert) oder `AWS_BEARER_TOKEN_BEDROCK`.
-2. **AWS-Profil / SSO**: Profilname in den Settings oder `AWS_PROFILE` (vorher `aws sso login --profile …`).
-3. **IAM-Credentials / Rolle**: `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, ECS-/EKS-/EC2-Rollen – Standard-AWS-Credential-Chain.
+1. **Bedrock API key** in the settings (stored encrypted) or `AWS_BEARER_TOKEN_BEDROCK`.
+2. **AWS profile / SSO**: profile name in the settings or `AWS_PROFILE` (run `aws sso login --profile …` first).
+3. **IAM credentials / role**: `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, ECS/EKS/EC2 roles – the standard AWS credential chain.
 
-Region über die Settings oder `AWS_REGION`. In EU-Regionen die `eu.*`-Inference-Profile verwenden.
+Region via the settings or `AWS_REGION`. In EU regions, use the `eu.*` inference profiles.
 
 ### Claude Agent SDK
 
-Die Engine startet Claude Code (`@anthropic-ai/claude-agent-sdk`, native Binary aus den `optionalDependencies`) als Subprozess – vollständig isoliert: keine eingebauten Tools (Bash, Read, Write …), keine lokalen `~/.claude`-Settings, Hooks, Skills oder `CLAUDE.md`, keine claude.ai-Connectors, keine gespeicherten Sessions. Der Agent sieht nur die SpecHub-Tools (als In-Process-MCP-Server `mcp__spechub__*`). Das gilt für die Spec-Generierung; der Review-Agent nutzt eingebaute Tools nur lesend (siehe [Code Reviews](#code-reviews)).
+The engine starts Claude Code (`@anthropic-ai/claude-agent-sdk`, native binary from the `optionalDependencies`) as a subprocess – fully isolated: no built-in tools (Bash, Read, Write …), no local `~/.claude` settings, hooks, skills or `CLAUDE.md`, no claude.ai connectors, no saved sessions. The agent only sees the SpecHub tools (as the in-process MCP server `mcp__spechub__*`). This applies to spec generation; the review agent uses built-in tools read-only (see [Code reviews](#code-reviews)).
 
-Authentifizierung (Settings → „Authentication“):
+Authentication (Settings → "Authentication"):
 
-1. **Anthropic API key** – Key aus der Claude Console eures Org-Workspaces (`sk-ant-api…`), Fallback `ANTHROPIC_API_KEY`.
-2. **Claude OAuth token** – mit dem Enterprise-/Team-Account `claude setup-token` ausführen und den Token (`sk-ant-oat…`) eintragen, Fallback `CLAUDE_CODE_OAUTH_TOKEN`. Ob die Nutzung über ein Abo-Konto für euren Einsatz zulässig ist, regeln die Bedingungen eurer Organisation.
-3. **Server environment** – der Subprozess erbt die Umgebung (z. B. `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` oder `CLAUDE_CODE_USE_BEDROCK=1`).
+1. **Anthropic API key** – a key from the Claude Console of your org workspace (`sk-ant-api…`), fallback `ANTHROPIC_API_KEY`.
+2. **Claude OAuth token** – run `claude setup-token` with the Enterprise/Team account and enter the token (`sk-ant-oat…`), fallback `CLAUDE_CODE_OAUTH_TOKEN`. Whether using a subscription account is allowed for your use case is governed by your organization's terms.
+3. **Server environment** – the subprocess inherits the environment (e.g. `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` or `CLAUDE_CODE_USE_BEDROCK=1`).
 
-Credentials aus den Settings haben Vorrang; konkurrierende Variablen werden für den Subprozess entfernt (ein API-Key würde sonst ein OAuth-Token übersteuern). „Save & test model“ zeigt an, welche Credential tatsächlich verwendet wurde. Das Thinking-Level wird auf Claudes `effort` abgebildet (`off`/`minimal` → `low`).
+Credentials from the settings take precedence; competing variables are removed for the subprocess (an API key would otherwise override an OAuth token). "Save & test model" shows which credential was actually used. The thinking level is mapped to Claude's `effort` (`off`/`minimal` → `low`).
 
-### Umgebungsvariablen
+### Environment variables
 
-Siehe [`.env.example`](.env.example). Wichtig: `SPECHUB_SECRET_KEY` (32 Byte, base64/hex) für die Token-Verschlüsselung – ohne Angabe wird einmalig `data/secret.key` erzeugt.
+See [`.env.example`](.env.example). Important: `SPECHUB_SECRET_KEY` (32 bytes, base64/hex) for token encryption – if unset, `data/secret.key` is generated once.
 
 ## Docker
 
 ```bash
-docker compose up --build    # http://127.0.0.1:3000, Daten im Volume spechub-data
+docker compose up --build    # http://127.0.0.1:3000, data in the volume spechub-data
 ```
 
-Der Port ist bewusst nur an `127.0.0.1` gebunden. `~/.aws` wird für Bedrock-Profile/SSO in den Container gemountet.
+The port is deliberately bound to `127.0.0.1` only. `~/.aws` is mounted into the container for Bedrock profiles/SSO.
 
-> ⚠️ **Keine Authentifizierung im PoC.** Wer die App erreicht, kann über die hinterlegten Tokens auf Jira und GitHub zugreifen. Nur lokal oder hinter einem geschützten Unternehmenszugang betreiben.
+> ⚠️ **No authentication in the PoC.** Anyone who can reach the app can access Jira and GitHub through the stored tokens. Run it only locally or behind protected corporate access.
 
-## Funktionsweise
+## How it works
 
-### Projekte
+### Projects
 
 | | |
 | --- | --- |
-| **Board** | Tickets werden live geladen und nach Sprints gruppiert (aktiv, zukünftig, Backlog, letzte 5 abgeschlossene). |
-| **Only mine** | Pro Projekt (Default: an), in der Ticket-Liste umschaltbar: nur Tickets mit `assignee = currentUser()` – also dem Account der Jira-Verbindung. Leere zukünftige/abgeschlossene Sprints werden dann ausgeblendet. |
-| **Repositories** | 1..n, sortiert, je **GitHub** (`owner/repo`) oder **GitLab** (`group/subgroup/project`, gitlab.com oder self-managed). Pro Ticket: **„All affected repositories“** (Default bei mehreren Repos) – der Agent legt in jedem Repository, das Code-Änderungen braucht, einen eigenen, in sich vollständigen Change `openspec/changes/<id>/` an (gleiche Change-ID, Vertrag zwischen den Repos unter *Impact*), **oder** genau ein Ziel-Repository. Nicht betroffene Repositories liest der Agent als read-only Kontext. |
+| **Board** | Tickets are loaded live and grouped by sprint (active, future, backlog, last 5 completed). |
+| **Only mine** | Per project (default: on), toggled in the ticket list: only tickets with `assignee = currentUser()` – i.e. the account of the Jira connection. Empty future/completed sprints are then hidden. |
+| **Repositories** | 1..n, ordered, each **GitHub** (`owner/repo`) or **GitLab** (`group/subgroup/project`, gitlab.com or self-managed). Per ticket: **"All affected repositories"** (default with several repositories) – the agent creates a separate, self-contained change `openspec/changes/<id>/` in every repository that needs code changes (same change ID, the contract between the repositories under *Impact*), **or** exactly one target repository. The agent reads unaffected repositories as read-only context. |
 
-Pro Projekt und Ticket gibt es genau einen Spec-Change. Mehrere Projekte können dasselbe Repository nutzen; existierende Branches werden auch dann nie überschrieben.
+There is exactly one spec change per project and ticket. Several projects can use the same repository; existing branches are never overwritten, even then.
 
-### Status pro Ticket
+### Status per ticket
 
-| Status | Aktion |
+| Status | Action |
 | --- | --- |
-| No Specs | Ziel-Repository wählen, **Create Specs** (plus Erkennung bereits vorhandener Specs/Branches in allen Projekt-Repos mit Import) |
-| Generating | Live-Agent-Log (SSE), Cancel |
-| Draft | Specs ansehen (Rendered/Source/Diff), **Update Specs**, Validate, **Undo last change**, **Create Branch** |
-| Published | Branch-Links (pro Repo) + **Implement**-Ansicht (siehe unten), **Create draft PR/MR** |
+| No Specs | Choose the target repository, **Create Specs** (plus detection of existing specs/branches in all project repositories, with import) |
+| Generating | Live agent log (SSE), Cancel |
+| Draft | View specs (Rendered/Source/Diff), **Update Specs**, Validate, **Undo last change**, **Create Branch** |
+| Published | Branch links (per repository) + **Implement** view (see below), **Create draft PR/MR** |
 | Error | **Retry** |
 
 ### Agent
 
-Modularer Agent: `runtime.ts` orchestriert (Snapshots, Prompts, Validierung, Persistenz) und spricht nur das Interface `AgentEngine` (`src/lib/agent/engines/types.ts`) an. Implementierungen:
+Modular agent: `runtime.ts` orchestrates (snapshots, prompts, validation, persistence) and only talks to the `AgentEngine` interface (`src/lib/agent/engines/types.ts`). Implementations:
 
-| Engine | Paket | Hinweise |
+| Engine | Package | Notes |
 | --- | --- | --- |
-| `pi` | `@mariozechner/pi-agent-core` | Viele Provider, eigenes Context-Pruning alter Tool-Ergebnisse |
-| `claude-agent-sdk` | `@anthropic-ai/claude-agent-sdk` | Claude-Code-Harness inkl. Kontext-Management; Auth per API-Key oder OAuth-Token |
+| `pi` | `@mariozechner/pi-agent-core` | Many providers, its own context pruning of old tool results |
+| `claude-agent-sdk` | `@anthropic-ai/claude-agent-sdk` | Claude Code harness including context management; auth via API key or OAuth token |
 
-Eine weitere Engine = `AgentEngine` implementieren und in `engines/index.ts` registrieren. Die Tools sind engine-neutral (Zod-Schemas, `tools/types.ts`) und werden pro Engine adaptiert (JSON Schema für Pi, MCP-Tools für das Claude Agent SDK). Tool-Set:
+Another engine = implement `AgentEngine` and register it in `engines/index.ts`. The tools are engine-neutral (Zod schemas, `tools/types.ts`) and adapted per engine (JSON Schema for Pi, MCP tools for the Claude Agent SDK). Tool set:
 
-| Tool | Zweck |
+| Tool | Purpose |
 | --- | --- |
-| `get_jira_issue` | Ticket-Kontext (auch Parent/verlinkte Tickets) |
-| `list_repository_files`, `read_repository_file`, `search_repository` | Read-only Snapshot des Base Branch (Tarball via GitHub API); bei Projekten mit mehreren Repos mit optionalem Parameter `repository` |
-| `read_specs` | Draft-Artefakte bzw. bestehende `openspec/specs` des Ziel-Repos |
-| `write_spec`, `delete_spec` | Artefakte im Draft (DB) – nie direkt im Repo |
-| `validate_specs` | `openspec validate` in einer Sandbox mit den bestehenden Repo-Specs |
+| `get_jira_issue` | Ticket context (including parent/linked tickets) |
+| `list_repository_files`, `read_repository_file`, `search_repository` | Read-only snapshot of the base branch (tarball via the GitHub API); in projects with several repositories with an optional `repository` parameter |
+| `read_specs` | Draft artifacts or the existing `openspec/specs` of the target repository |
+| `write_spec`, `delete_spec` | Artifacts in the draft (DB) – never directly in the repository |
+| `validate_specs` | `openspec validate` in a sandbox with the repository's existing specs |
 
-Die OpenSpec-Artefakt-Instruktionen werden zur Laufzeit per `openspec instructions` aus dem Schema des Changes geholt. Standard ist SpecHubs eigenes Schema **`spechub`** (`schemas/spechub/`, siehe [OpenSpec-Schema](#openspec-schema-spechub)); nur wenn das Repo in `openspec/config.yaml` ein eigenes Schema (≠ `spec-driven`) konfiguriert, wird dieses verwendet. Nach jedem Lauf validiert das Backend erneut und lässt den Agenten bei Fehlern bis zu zweimal nachbessern. Fehlende Informationen landen als **Assumptions** / **Open Questions** in `design.md`.
+The OpenSpec artifact instructions are fetched at runtime via `openspec instructions` from the change's schema. The default is SpecHub's own schema **`spechub`** (`schemas/spechub/`, see [OpenSpec schema](#openspec-schema-spechub)); only if the repository configures its own schema (≠ `spec-driven`) in `openspec/config.yaml` is that one used. After every run the backend validates again and lets the agent fix errors up to twice. Missing information goes into `design.md` as **Assumptions** / **Open Questions**.
 
-**Refinement** ist kein Chat: Jeder Lauf erhält Ticket, aktuelle Specs, Repo-Kontext und die neue Anweisung. **Undo** setzt alle Dateien eines Laufs auf den vorherigen Stand zurück (einstufig).
+**Refinement** is not a chat: every run gets the ticket, the current specs, the repository context and the new instruction. **Undo** resets all files of a run to their previous state (one level).
 
-### OpenSpec-Schema `spechub`
+### OpenSpec schema `spechub`
 
-`schemas/spechub/` (`schema.yaml` + `templates/`) ist das Vanilla-Schema `spec-driven` von OpenSpec, angepasst an SpecHub:
+`schemas/spechub/` (`schema.yaml` + `templates/`) is OpenSpec's vanilla `spec-driven` schema, adapted to SpecHub:
 
-| Artefakt | Anpassung |
+| Artifact | Adaptation |
 | --- | --- |
-| `proposal.md` | Abschnitt **Ticket** (Jira-Key) und **Acceptance Criteria** – jedes Kriterium des Tickets zeigt auf die Szenarien, die es abdecken (Review gegen das Ticket) |
-| `design.md` | immer anlegen; feste Abschnitte **Human Involvement**, **Assumptions**, **Open Questions** (statt „frag den User“ – der Lauf ist nicht interaktiv, beantwortet wird per Refinement) |
-| `tasks.md` | **Owner pro Task**: ohne Tag = Coding-Agent (Claude Code), `- [ ] 1.2 [human] …` = Entwickler (Credentials, Entscheidungen, externe Systeme, manuelle/visuelle Prüfung, Rollout). Human-Tasks sagen konkret was, wann fertig und welche Tasks sie brauchen (`– needed by 3.1`). Keine Tasks für Branch, Push, PR/MR, Jira, Archivierung – die übernimmt SpecHub. |
-| `apply` | Regeln für Claude Code (`openspec instructions apply`, z. B. über `/opsx:apply`): Tasks sofort abhaken, `[human]`-Tasks überspringen und nie abhaken, bei Abhängigkeit stoppen und melden, kleine Commits, nicht pushen, Specs nicht an den Code anpassen |
+| `proposal.md` | Sections **Ticket** (Jira key) and **Acceptance Criteria** – every criterion of the ticket points to the scenarios that cover it (review against the ticket) |
+| `design.md` | Always created; fixed sections **Human Involvement**, **Assumptions**, **Open Questions** (instead of "ask the user" – the run is not interactive, answers come via refinement) |
+| `tasks.md` | **Owner per task**: no tag = coding agent (Claude Code), `- [ ] 1.2 [human] …` = developer (credentials, decisions, external systems, manual/visual checks, rollout). Human tasks state concretely what to do, when it is done and which tasks need them (`– needed by 3.1`). No tasks for branch, push, PR/MR, Jira or archiving – SpecHub handles those. |
+| `apply` | Rules for Claude Code (`openspec instructions apply`, e.g. via `/opsx:apply`): check off tasks right away, skip `[human]` tasks and never check them off, stop and report on a dependency, small commits, don't push, don't adapt the specs to the code |
 
-**Installation in den Repositories:** OpenSpec löst das Schema eines Changes projekt-lokal auf (`openspec/schemas/<name>/`). Beim Generieren/Validieren legt SpecHub das Schema in die Sandbox; beim **Create Branch** kommt es mit in den Commit (`openspec/schemas/spechub/**`), falls das Repo es noch nicht oder in älterer `version` hat – zusammen mit `openspec/config.yaml` (`schema: spechub`, nur wenn nicht vorhanden) und `.openspec.yaml` des Changes. Damit funktionieren `openspec validate`/`instructions apply` und OpenSpecs Claude-Skills auch lokal. Schema ändern = Dateien anpassen und `version` erhöhen; das nächste veröffentlichte Ticket aktualisiert die Kopie im Repo. Bestehende Changes mit `spec-driven` bleiben unverändert (Tasks ohne Tag gelten als Agent-Tasks).
+**Installation in the repositories:** OpenSpec resolves a change's schema project-locally (`openspec/schemas/<name>/`). When generating/validating, SpecHub puts the schema into the sandbox; on **Create Branch** it goes into the commit (`openspec/schemas/spechub/**`) if the repository doesn't have it yet or has an older `version` – together with `openspec/config.yaml` (`schema: spechub`, only if missing) and the change's `.openspec.yaml`. This makes `openspec validate`/`instructions apply` and OpenSpec's Claude skills work locally too. Changing the schema = edit the files and bump `version`; the next published ticket updates the copy in the repository. Existing changes with `spec-driven` stay unchanged (tasks without a tag count as agent tasks).
 
-**Sichtbarkeit:** Specs (Draft) zeigen oben *Open questions* und *Tasks for you*; Implement zeigt *Your tasks* (abhakbar, sobald der Branch ausgecheckt ist) und markiert Human-Tasks mit „You“; die Overview-Karte trägt ein violettes Badge mit der Zahl offener Human-Tasks, und sind nur noch diese offen, steht das Ticket hervorgehoben auf „Agent tasks done – N tasks for you left“. Der kopierte Claude-Code-Befehl enthält die `[human]`-Regel auch für Repos mit eigenem Schema.
+**Visibility:** Specs (draft) show *Open questions* and *Tasks for you* at the top; Implement shows *Your tasks* (can be checked off once the branch is checked out) and marks human tasks with "You"; the overview card carries a violet badge with the number of open human tasks, and if only those are left, the ticket is highlighted as "Agent tasks done – N tasks for you left". The copied Claude Code command contains the `[human]` rule even for repositories with their own schema.
 
-### Implementierung (Claude Code im Terminal)
+### Implementation (Claude Code in the terminal)
 
-Es gibt keinen Implementierungs-Agenten in SpecHub – du arbeitest mit Claude Code in deinem Terminal, SpecHub liefert Vorbereitung und Überblick:
+There is no implementation agent in SpecHub – you work with Claude Code in your terminal, SpecHub provides the preparation and the overview:
 
-1. **Klon finden** – SpecHub durchsucht den lokalen Ordner des Workspaces (bis 3 Ebenen) nach Git-Repositories und ordnet sie über ihre Remote-URL dem Repository des Projekts zu.
-2. **Branch auschecken** – die Ansicht zeigt pro Repository, ob der Feature Branch ausgecheckt ist (sonst auf welchem Branch der Klon steht, ob es uncommittete Änderungen gibt, ↑ nicht gepusht / ↓ hinterher). **Check out branch** holt den Branch (Fetch mit dem Token aus den Settings, nicht mit deinen SSH-Keys) und wechselt dorthin; ein Klon mit uncommitteten Änderungen auf einem anderen Branch wird nicht angefasst. Git-Hooks des Klons laufen dabei nicht.
-3. **Prompt** – **Copy prompt** kopiert nur den Prompt (wie **Copy fix prompt** bei Reviews) zum Einfügen in Claude Code im ausgecheckten Branch; er verweist auf `openspec/changes/<id>`, `tasks.md` und bei mehreren Repositories auf die jeweils anderen.
-4. **Push & Base Branch** – **Push** schiebt Claude Codes Commits (nur Fast-Forward, nie force). Die Konfliktprüfung zeigt, ob der Branch sauber in den Base Branch mergt und wie viele Commits der Base Branch voraus ist. Ist er voraus und konfliktfrei, holt **Merge <base> into branch** ihn per Merge (kein Rebase) in den lokalen Branch – im Arbeitsverzeichnis, wenn der Branch ausgecheckt ist (nur ohne uncommittete Änderungen), sonst ohne den Klon anzufassen. Gepusht wird danach mit **Push**. Autor des Merge-Commits ist die Git-Identität des Klons, sonst der Besitzer des Tokens. Bei Konflikten: Prompt für Claude Code kopieren.
-5. **Fortschritt** – Tasks aus `tasks.md` mit Haken und Fortschrittsbalken (live aus dem Arbeitsverzeichnis, solange der Branch ausgecheckt ist, sonst vom gepushten Branch), Commits seit dem Base Branch (lokale, noch nicht gepushte markiert) und geänderte Dateien mit +/− (uncommittete markiert).
-6. **PR/MR** – **Create draft PR/MR** legt pro Repository einen Draft mit Ticket-Link, Why/What aus `proposal.md` und Task-Stand an. Gepusht wird von dir (`git push`).
+1. **Find the clone** – SpecHub searches the workspace's local folder (up to 3 levels deep) for Git repositories and matches them to the project's repositories by their remote URL.
+2. **Check out the branch** – the view shows per repository whether the feature branch is checked out (otherwise which branch the clone is on, whether there are uncommitted changes, ↑ not pushed / ↓ behind). **Check out branch** fetches the branch (with the token from the settings, not with your SSH keys) and switches to it; a clone with uncommitted changes on another branch is left alone. The clone's Git hooks don't run.
+3. **Prompt** – **Copy prompt** copies just the prompt (like **Copy fix prompt** for reviews) to paste into Claude Code on the checked-out branch; it refers to `openspec/changes/<id>`, `tasks.md` and, with several repositories, to the other ones.
+4. **Push & base branch** – **Push** pushes Claude Code's commits (fast-forward only, never force). The conflict check shows whether the branch merges cleanly into the base branch and how many commits the base branch is ahead. If it is ahead and conflict-free, **Merge <base> into branch** merges it (no rebase) into the local branch – in the working tree if the branch is checked out (only without uncommitted changes), otherwise without touching the clone. Push afterwards with **Push**. The merge commit's author is the clone's Git identity, otherwise the token's owner. On conflicts: copy the prompt for Claude Code.
+5. **Progress** – tasks from `tasks.md` with checkboxes and a progress bar (live from the working tree while the branch is checked out, otherwise from the pushed branch), commits since the base branch (local, unpushed ones marked) and changed files with +/− (uncommitted ones marked).
+6. **PR/MR** – **Create draft PR/MR** creates a draft per repository with the ticket link, Why/What from `proposal.md` and the task status. You push yourself (`git push`).
 
-### Code Reviews
+### Code reviews
 
-Seite **Reviews** (`/reviews`, `src/lib/review/`):
+Page **Reviews** (`/reviews`, `src/lib/review/`):
 
 | | |
 | --- | --- |
-| **Inbox** | Offene PRs/MRs aller verbundenen Provider, gruppiert in **„Waiting for my review“** (GitHub `review-requested:@me`, GitLab `reviewer_id` = Token-User) und **„Created by me“**. Badge mit Status/Rating des letzten Reviews. |
-| **Review-Agent** | Pro PR/MR: Skill wählen, **Assign review agent**. Claude bekommt einen read-only Workspace (Merge-Base als Commit `review-base`, Head als `HEAD`; Diff = `git diff review-base...HEAD`) und den Skill im Systemprompt (Zusatzdateien des Skills liegen daneben). Live-Log, Cancel, beliebig viele Reviews pro PR/MR (Historie). |
-| **Skills** | Ordner mit `SKILL.md` (Frontmatter `name`/`description`). Suchreihenfolge: konfigurierte Verzeichnisse → `~/.claude/skills` → mitgelieferte `skills/` (`code-review`). Die Ausgabe läuft immer über die SpecHub-Tools – Ausgabeanweisungen eines Skills (z. B. „schreibe `code-review.md`“) werden übersteuert. |
-| **Kommentare** | `add_review_comment` auf Datei + Zeile (neue oder alte Seite, optional Bereich) mit Severity (*blocker, major, minor, nit, question, praise*), Begründung und optionalem Code-Vorschlag. Zeilen außerhalb des Diffs werden abgelehnt. |
-| **Follow-up** | Gibt es schon ein fertiges Review, wählt man **Follow-up review** (Default) oder **Independent review**. Das Follow-up bekommt die Findings des letzten Reviews mit ihrem Status (veröffentlicht / Entwurf / *verworfen* = von dir abgelehnt, wird nicht wiederholt), die **Antworten auf GitHub/GitLab** zu den veröffentlichten Kommentaren und die übrige Diskussion. Der zuletzt geprüfte Head liegt als `review-previous` im Workspace (`git diff review-previous HEAD` = Änderungen seit dem letzten Review). Pro altem Finding: `assess_previous_finding` → *resolved*, *open*, *explained* (Begründung des Autors überzeugt) oder *obsolete*; `submit_review` erst, wenn alle eingeordnet sind. Offene, veröffentlichte Findings werden nicht neu kommentiert, sondern ins nächste Follow-up weitergetragen. Summary mit Rating-Verlauf (z. B. 3/10 → 8/10) und Status jedes alten Findings. |
-| **Ergebnis** | `submit_review`: Executive Summary, **Rating 1–10**, Verdict (*Approve, Approve with comments, Changes requested, Needs human review*) + Begründung. „Approve“ ist bei offenen Blockern/Majors/Fragen nicht möglich. |
-| **Veröffentlichen** | Kommentare sind **Entwürfe**: im Diff ansehen, bearbeiten, verwerfen und **selbst ergänzen** (Hover über die Zeilennummer → „+“, Schweregrad/Titel/Text; ohne „AI-generated“-Footer, Badge „You“), dann einzeln oder gesammelt mit **Send review** (plus Summary als Kommentar) auf GitHub/GitLab posten – optional automatisch nach dem Lauf. Inline über `pulls.createReviewComment` bzw. GitLab-Discussions mit Diff-Position (inkl. Suggestion-Blöcken); lehnt der Provider eine Position ab, wird der Kommentar als normaler Kommentar mit Datei/Zeile gepostet. GitLab-Mehrzeilen-Kommentare hängen an der letzten Zeile. |
-| **Reviewed → Autor → Re-Review** | Hast du bei einem PR/MR **anderer** Kommentare gesendet oder ihn **approved**, wandert er im Board von *Review* nach *Pull request* („Waiting for author“ / „Approved“). Pusht der Autor neue Commits, kommt er mit „Updated – review again“ zurück nach *Review* (Follow-up-Review starten, nur die neuen Änderungen). In der Detailansicht: **Approve** und **Merge** (mit Bestätigung; der Head muss noch der sein, den du gesehen hast). Merge-Methode bei GitHub: Merge-Commit, sonst Squash, sonst Rebase – je nach Repo-Einstellung. |
-| **Findings an den Fix-Agenten** | **Copy fix prompt (N)** kopiert die offenen, nicht verworfenen Findings (nach Schweregrad, mit Datei:Zeile, Begründung und Suggestion) als fertigen Prompt für Claude Code im Branch des PRs. Verwerfen im Diff wirkt direkt auf den Prompt. |
-| **Fix locally** | Nur bei eigenen offenen PRs/MRs und nur, solange der Fix-Prompt etwas enthält (Findings oder offene Kommentare) oder lokale Commits noch nicht gepusht sind: Source Branch im lokalen Klon auschecken, Fix-Prompt dort in Claude Code einfügen, Commits pushen, Konfliktprüfung und **Merge <target> into branch**. Hat nichts mit dem Review-Agenten zu tun, der in einem eigenen read-only Workspace läuft. |
+| **Inbox** | Open PRs/MRs of all connected providers, grouped into **"Waiting for my review"** (GitHub `review-requested:@me`, GitLab `reviewer_id` = token user) and **"Created by me"**. Badge with the status/rating of the latest review. |
+| **Review agent** | Per PR/MR: choose a skill, **Assign review agent**. Claude gets a read-only workspace (merge base as commit `review-base`, head as `HEAD`; diff = `git diff review-base...HEAD`) and the skill in the system prompt (the skill's additional files sit next to it). Live log, Cancel, any number of reviews per PR/MR (history). |
+| **Skills** | Folders with a `SKILL.md` (frontmatter `name`/`description`). Lookup order: configured directories → `~/.claude/skills` → bundled `skills/` (`code-review`). Output always goes through the SpecHub tools – a skill's output instructions (e.g. "write `code-review.md`") are overridden. |
+| **Comments** | `add_review_comment` on file + line (new or old side, optionally a range) with severity (*blocker, major, minor, nit, question, praise*), rationale and an optional code suggestion. Lines outside the diff are rejected. |
+| **Follow-up** | If there is already a finished review, you choose **Follow-up review** (default) or **Independent review**. The follow-up gets the findings of the last review with their status (published / draft / *discarded* = rejected by you, not repeated), the **replies on GitHub/GitLab** to the published comments and the rest of the discussion. The last reviewed head is in the workspace as `review-previous` (`git diff review-previous HEAD` = changes since the last review). Per old finding: `assess_previous_finding` → *resolved*, *open*, *explained* (the author's reasoning is convincing) or *obsolete*; `submit_review` only once all of them are assessed. Open, published findings are not commented again but carried over into the next follow-up. Summary with the rating history (e.g. 3/10 → 8/10) and the status of every old finding. |
+| **Result** | `submit_review`: executive summary, **rating 1–10**, verdict (*Approve, Approve with comments, Changes requested, Needs human review*) + rationale. "Approve" is not possible with open blockers/majors/questions. |
+| **Publishing** | Comments are **drafts**: view them in the diff, edit, discard and **add your own** (hover over the line number → "+", severity/title/text; without the "AI-generated" footer, badge "You"), then post them one by one or all at once with **Send review** (plus the summary as a comment) to GitHub/GitLab – optionally automatically after the run. Inline via `pulls.createReviewComment` or GitLab discussions with a diff position (including suggestion blocks); if the provider rejects a position, the comment is posted as a regular comment with file/line. GitLab multi-line comments attach to the last line. |
+| **Reviewed → author → re-review** | Once you have sent comments on someone **else's** PR/MR or **approved** it, it moves on the board from *Review* to *Pull request* ("Waiting for author" / "Approved"). When the author pushes new commits, it comes back to *Review* as "Updated – review again" (start a follow-up review, only the new changes). In the detail view: **Approve** and **Merge** (with confirmation; the head must still be the one you saw). Merge method on GitHub: merge commit, otherwise squash, otherwise rebase – depending on the repository settings. |
+| **Findings to the fix agent** | **Copy fix prompt (N)** copies the open, non-discarded findings (by severity, with file:line, rationale and suggestion) as a ready-made prompt for Claude Code on the PR's branch. Discarding in the diff affects the prompt directly. |
+| **Fix locally** | Only for your own open PRs/MRs, and only while the fix prompt contains something (findings or open comments) or local commits are not pushed yet: check out the source branch in the local clone, paste the fix prompt into Claude Code there, push the commits, conflict check and **Merge <target> into branch**. Has nothing to do with the review agent, which runs in its own read-only workspace. |
 
-**Sicherheit** (`src/lib/review/policy.ts`): Der MR-Code ist nicht vertrauenswürdig und wird **nie ausgeführt**. Arbeitsbaum read-only, keine Write/Edit-Tools, Bash nur mit Allowlist lesender Befehle (`git log/diff/show/blame`, `grep`, `rg`, `find`, `cat`, `sed -n`, …) ohne Umleitungen, keine Pfade außerhalb des Workspaces, kein Web. Repo-Hooks, `CLAUDE.md`/Settings/Skills **des Repositories werden nicht geladen**; Tokens sind aus der Umgebung entfernt. Prompt Injection in Beschreibung/Code wird nur per Anweisung abgewehrt – Ergebnisse vor dem Veröffentlichen prüfen. Der Workspace wird nach dem Lauf gelöscht.
+**Security** (`src/lib/review/policy.ts`): The MR code is untrusted and is **never executed**. Read-only working tree, no Write/Edit tools, Bash only with an allowlist of reading commands (`git log/diff/show/blame`, `grep`, `rg`, `find`, `cat`, `sed -n`, …) without redirections, no paths outside the workspace, no web. The repository's hooks, `CLAUDE.md`/settings/skills **are not loaded**; tokens are removed from the environment. Prompt injection in the description/code is only countered by instructions – check the results before publishing. The workspace is deleted after the run.
 
-Token-Rechte: GitHub zusätzlich *Pull requests: Read & write* (Kommentare) – die Suche über `@me` funktioniert mit jedem PAT. GitLab Scope `api` bzw. fine-grained die Review-Rechte aus der Liste unten – wichtig: **Merge Request** Read zusätzlich unter *User* (die PR/MR-Liste nutzt den globalen Endpoint `/merge_requests`) und **User** Read (eigene User-ID für „Waiting for my review“).
+Token permissions: GitHub additionally *Pull requests: Read & write* (comments) – the search via `@me` works with any PAT. GitLab scope `api`, or fine-grained the review permissions from the list below – important: **Merge Request** Read additionally under *User* (the PR/MR list uses the global endpoint `/merge_requests`) and **User** Read (own user ID for "Waiting for my review").
 
 ### GitHub & GitLab
 
-Alle Git-Operationen laufen über eine kleine Provider-Abstraktion (`src/lib/scm/`): GitHub via Octokit, GitLab via REST API v4. Snapshot, Erkennung bestehender Specs/Branches und die Publish-Regeln sind provider-unabhängig.
+All Git operations go through a small provider abstraction (`src/lib/scm/`): GitHub via Octokit, GitLab via REST API v4. The snapshot, the detection of existing specs/branches and the publish rules are provider-independent.
 
 | | GitHub | GitLab |
 | --- | --- | --- |
-| Token | Fine-grained PAT (Resource owner = Org, Contents R/W) oder classic PAT `repo` | Classic PAT / Group / Project Access Token mit Scope `api` **oder** Fine-grained PAT (s. u.), jeweils mind. Rolle Developer |
-| Snapshot | Tarball-API | `repository/archive.tar.gz` |
-| Publish | Tree + Commit, dann Ref anlegen (atomar) | Branch am Base-Commit anlegen (atomar, schlägt fehl wenn vorhanden), dann **ein** Commit über die Commits-API (create/update je Datei); bei Fehler wird der leere Branch wieder gelöscht |
-| Draft PR/MR | `pulls.create` mit `draft: true` | Merge Request mit Titel-Präfix `Draft:` |
-| Branch-Link | `…/tree/<branch>` | `…/-/tree/<branch>` |
+| Token | Fine-grained PAT (resource owner = org, Contents R/W) or classic PAT `repo` | Classic PAT / group / project access token with scope `api` **or** fine-grained PAT (see below), each with at least the Developer role |
+| Snapshot | Tarball API | `repository/archive.tar.gz` |
+| Publish | Tree + commit, then create the ref (atomic) | Create the branch at the base commit (atomic, fails if it exists), then **one** commit via the Commits API (create/update per file); on failure the empty branch is deleted again |
+| Draft PR/MR | `pulls.create` with `draft: true` | Merge request with title prefix `Draft:` |
+| Branch link | `…/tree/<branch>` | `…/-/tree/<branch>` |
 
-**GitLab Fine-grained PAT** (GitLab ≥ 19.2) – minimale Berechtigungen:
+**GitLab fine-grained PAT** (GitLab ≥ 19.2) – minimal permissions:
 
-- *Group and project* (Gruppe/Projekte der Repos auswählen): **Project** Read, **Member** Read, **Repository** Read, **Branch** Read/Create/Delete, **Commit** Create
-- *User*: **User** Read (Verbindungstest, Rechteprüfung, Reviewer-Filter), **Project** Read (Projektliste im Editor)
-- Für **Reviews** zusätzlich – *Group and project*: **Merge Request** Read + Create (Create = Inline-Kommentare im Diff), **Work Item** Create (Summary/allgemeine Kommentare); *User*: **Merge Request** Read (Liste „Created by me“ / „Waiting for my review“)
+- *Group and project* (select the group/projects of the repositories): **Project** Read, **Member** Read, **Repository** Read, **Branch** Read/Create/Delete, **Commit** Create
+- *User*: **User** Read (connection test, permission check, reviewer filter), **Project** Read (project list in the editor)
+- For **reviews** additionally – *Group and project*: **Merge Request** Read + Create (Create = inline comments in the diff), **Work Item** Create (summary/general comments); *User*: **Merge Request** Read (lists "Created by me" / "Waiting for my review")
 
 ### Publishing
 
-Deterministischer Backend-Code: validieren (pro Repository) → in jedem Repository mit Specs Branch `feature/<KEY>-<slug>` vom Base Branch → ein Commit `docs(spec): add OpenSpec for <KEY>` mit `openspec/changes/<change-id>/**` (plus `openspec/config.yaml`, falls im Repo nicht vorhanden). Existierende Branches werden erkannt und nie überschrieben. Scheitert ein Repository, bleiben die erfolgreichen Branches erhalten und „Create Branches“ kann erneut ausgeführt werden. Für Push und PRs braucht der Token zusätzlich *Pull requests: Read & write* (GitHub) bzw. Merge-Request-Rechte (GitLab).
+Deterministic backend code: validate (per repository) → in every repository with specs, branch `feature/<KEY>-<slug>` off the base branch → one commit `docs(spec): add OpenSpec for <KEY>` with `openspec/changes/<change-id>/**` (plus `openspec/config.yaml` if the repository doesn't have one). Existing branches are detected and never overwritten. If one repository fails, the successful branches are kept and "Create Branches" can be run again. For push and PRs the token additionally needs *Pull requests: Read & write* (GitHub) or merge request permissions (GitLab).
 
-## Projektstruktur
+## Project structure
 
 ```
 src/
-├── app/                  # Next.js App Router: Overview (/), Specs, Implement, Reviews, Settings (Connections + Projects), API-Routen (/api/**, Tickets unter /api/projects/[id]/…)
+├── app/                  # Next.js App Router: Overview (/), Specs, Implement, Reviews, Settings (connections + projects), API routes (/api/**, tickets under /api/projects/[id]/…)
 ├── components/           # ticket-sidebar, ticket-details, reviews, implementation, spec-viewer, spec-refinement, agent-activity, projects, settings
 └── lib/
-    ├── jira/             # REST-Client, Wiki→Markdown, Status-Sync (sync.ts, für alle Ticket-Quellen)
-    ├── tickets/          # Ticket-Quelle pro Projekt: tracker.ts (Jira | GitHub), github.ts (GitHub Projects v2 über GraphQL)
-    ├── scm/              # GitHub (Octokit) & GitLab (REST v4) Provider, Snapshot, Erkennung, Publish
-    ├── agent/            # runtime.ts, engines/ (pi, claude-agent-sdk), tools/, prompts/, events.ts (SSE-Registry)
-    ├── openspec/         # CLI-Wrapper: Sandbox, Validierung, Instruktionen
-    ├── specs/            # Lifecycle-Service, Artefakte + Undo, Repositories pro Change
-    ├── local/            # Lokale Klone: Suche, Checkout, Commits/Dateien, Tasks (tasks.md)
-    ├── impl/             # Reste der früheren Implementierung, die der Review-Agent mitnutzt (git, policy, checks, workspace)
-    ├── review/           # Code Reviews: service, runtime, workspace, policy, tools, skills, publish, diff
-    ├── projects.ts       # Projekte (Board + Repositories)
-    └── db/               # Prisma (SQLite, better-sqlite3 Adapter)
+    ├── jira/             # REST client, wiki → Markdown, status sync (sync.ts, for all ticket sources)
+    ├── tickets/          # Ticket source per project: tracker.ts (Jira | GitHub), github.ts (GitHub Projects v2 via GraphQL)
+    ├── scm/              # GitHub (Octokit) & GitLab (REST v4) providers, snapshot, detection, publish
+    ├── agent/            # runtime.ts, engines/ (pi, claude-agent-sdk), tools/, prompts/, events.ts (SSE registry)
+    ├── openspec/         # CLI wrapper: sandbox, validation, instructions
+    ├── specs/            # Lifecycle service, artifacts + undo, repositories per change
+    ├── local/            # Local clones: discovery, checkout, commits/files, tasks (tasks.md)
+    ├── impl/             # Leftovers of the former implementation stage that the review agent reuses (git, policy, checks, workspace)
+    ├── review/           # Code reviews: service, runtime, workspace, policy, tools, skills, publish, diff
+    ├── projects.ts       # Projects (ticket source + repositories)
+    └── db/               # Prisma (SQLite, better-sqlite3 adapter)
 prisma/schema.prisma      # Settings, Project, ProjectRepository, SpecChange, ChangeRepo, SpecArtifact, AgentRun, CodeReview, ReviewComment
-skills/code-review/       # Mitgelieferter Default-Skill für Reviews
-schemas/spechub/          # SpecHubs OpenSpec-Schema (Artefakt-Instruktionen, Templates, apply-Regeln)
-scripts/mock-services.mjs # Offline-Mocks für Demo & E2E
+skills/code-review/       # Bundled default skill for reviews
+schemas/spechub/          # SpecHub's OpenSpec schema (artifact instructions, templates, apply rules)
+scripts/mock-services.mjs # Offline mocks for demo & E2E
 ```
 
-## Bewusst nicht enthalten
+## Deliberately not included
 
-SSO, Multi-User, Rollen, Review-Workflow in SpecHub (Reviews laufen im Draft PR/MR), Jira-Write-back über den Status hinaus (Kommentare, Felder), Job-Queue, RAG – siehe PoC-Spezifikation. Laufende Agent-Runs (Specs, Reviews) leben im Node-Prozess; ein Neustart markiert sie als unterbrochen.
+SSO, multi-user, roles, a review workflow inside SpecHub (reviews happen in the draft PR/MR), Jira write-back beyond the status (comments, fields), a job queue, RAG – see the PoC specification. Running agent runs (specs, reviews) live in the Node process; a restart marks them as interrupted.
